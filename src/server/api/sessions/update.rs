@@ -230,6 +230,62 @@ pub(crate) async fn commit_session_parent_locked(
     Ok(())
 }
 
+/// `PATCH /api/sessions/:id/yolo`. Sets whether the agent skips permission prompts. The flag is
+/// a launch argument, so it takes effect the next time the session starts; like `mcp-access`
+/// it widens what the agent may do unattended, so the route needs a recent passphrase.
+pub async fn update_session_yolo(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateYoloBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let (task_state, task_id, yolo) = (state.clone(), id.clone(), body.yolo_mode);
+    let committed = tokio::spawn(async move {
+        let _held = lock_sessions_for_write(&task_state, &[&task_id]).await;
+        let profile = {
+            let instances = task_state.instances.read().await;
+            let Some(inst) = instances.iter().find(|i| i.id == task_id) else {
+                return Err(crate::server::api::session_not_found());
+            };
+            inst.source_profile.clone()
+        };
+        let persist_id = task_id.clone();
+        commit_profile_update(
+            &task_state,
+            profile,
+            "yolo update",
+            move |instances| {
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
+                    inst.yolo_mode = yolo;
+                }
+            },
+            None,
+        )
+        .await?;
+        tracing::info!(target: "session.sync", session = %task_id, field = "yolo_mode", value = yolo, "session updated");
+        Ok(())
+    })
+    .await;
+    match committed {
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "The yolo write did not finish.",
+            )
+        }
+    }
+    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
 /// `PATCH /api/sessions/:id/mcp-access`. Sets the session's own `mcp.access` layer; the
 /// route needs a recent passphrase like every other write of that setting.
 pub async fn update_session_mcp_access(

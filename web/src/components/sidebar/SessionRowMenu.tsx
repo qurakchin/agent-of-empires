@@ -13,6 +13,7 @@ import {
   Focus,
   Folders,
   ShieldCheck,
+  ShieldAlert,
   GitFork,
   Moon,
   Pencil,
@@ -97,6 +98,8 @@ export interface SingleRowActions {
   addProject: () => void;
   editGroup: () => void;
   editMcpAccess: () => void;
+  /** Flips YOLO mode for the one selected session (applies on its next start). */
+  toggleYolo?: () => void;
   switchView: (sessionId: string) => void;
   switchAgent: (sessionId: string) => void;
   switchAccount: (sessionId: string) => void;
@@ -292,6 +295,17 @@ export function SingleRowMenuItems({
           indent
         >
           aoe tools reach
+        </MenuItem>
+      ),
+      write && !!model.sessionId && !!a.toggleYolo && !!model.firstSession && (
+        <MenuItem
+          key="toggle-yolo"
+          onClick={a.toggleYolo}
+          testId="sidebar-context-menu-toggle-yolo"
+          icon={icon(ShieldAlert)}
+          indent
+        >
+          {model.firstSession.yolo_mode ? "YOLO: turn off (next start)" : "YOLO: turn on (next start)"}
         </MenuItem>
       ),
       write && !!model.sessionId && model.canAddProject && (

@@ -2548,6 +2548,14 @@ impl Instance {
                 routing.push(("GEMINI_CLI_HOME".into(), Some(base.to_str().context("Gemini home is not UTF-8")?.into())));
                 vec![base.join(".gemini")]
             }
+            "antigravity" => {
+                // `agy` keeps conversations under `~/.gemini/antigravity-cli` (the
+                // declared configuration directory when set); it exposes no
+                // environment override, so no routing variables are pinned.
+                let root = absolute(declared.clone().unwrap_or_else(|| home.join(".gemini/antigravity-cli")));
+                configuration.push(root.join("config"));
+                vec![root]
+            }
             _ => bail!("the effective {} conversation namespace is not attested; managed resume and fork are refused", agent.name),
         }
         };

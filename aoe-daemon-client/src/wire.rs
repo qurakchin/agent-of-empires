@@ -1432,6 +1432,12 @@ impl<'de> Deserialize<'de> for UpdateGroupBody {
     }
 }
 
+/// Body of `PATCH /api/sessions/{id}/yolo`: the new permission-skipping mode.
+#[derive(Serialize, Deserialize)]
+pub struct UpdateYoloBody {
+    pub yolo_mode: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct UpdateMcpAccessBody {
     pub mcp_access: crate::McpAccess,

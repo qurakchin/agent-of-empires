@@ -19,7 +19,7 @@ use crate::daemon::{
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
     SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody,
     UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody,
-    UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
+    UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody, UpdateYoloBody, WorkspaceRepoSummary,
 };
 use aoe_daemon_client::ResolveAccessRequestBody;
 

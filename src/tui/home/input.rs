@@ -6040,7 +6040,9 @@ impl HomeView {
                 );
                 match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => match self.get_instance(id) {
-                        Some(inst) => menu.with_mcp_access(id, inst.mcp_access),
+                        Some(inst) => menu
+                            .with_mcp_access(id, inst.mcp_access)
+                            .with_yolo(id, inst.yolo_mode),
                         None => menu,
                     },
                     _ => menu,
@@ -6189,6 +6191,15 @@ impl HomeView {
                 };
                 if let Err(e) = result {
                     self.info_dialog = Some(InfoDialog::new("Reach not changed", &e.to_string()));
+                }
+            }
+            ContextMenuAction::SetYolo(yolo) => {
+                let result = match reach_target {
+                    Some(id) => self.set_yolo_for(id, yolo),
+                    None => Ok(()),
+                };
+                if let Err(e) = result {
+                    self.info_dialog = Some(InfoDialog::new("YOLO not changed", &e.to_string()));
                 }
             }
             ContextMenuAction::Fork => self.open_fork_from_selection(),

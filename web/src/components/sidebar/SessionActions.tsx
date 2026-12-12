@@ -9,6 +9,7 @@ import {
   updateSessionGroup,
   removeSessionLink,
   saveSessionMcpAccess,
+  saveSessionYolo,
   type SessionMutation,
 } from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
@@ -256,6 +257,13 @@ function buildRowActions(
     addProject: after(openAttach),
     editGroup: after(() => setModal("group")),
     editMcpAccess: after(() => setModal("mcpAccess")),
+    toggleYolo: after(async () => {
+      const session = model.firstSession;
+      if (!session) return;
+      const mutation = await saveSessionYolo(session.id, !session.yolo_mode);
+      if (mutation) props.onSessionMutation(mutation);
+      else reportError("Could not change YOLO mode. Please try again.");
+    }),
     switchView: afterTarget("switchView", (s) => props.onSwitchView?.(s.id, s.view !== "structured")),
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {

@@ -684,6 +684,16 @@ impl HomeView {
         Ok(())
     }
 
+    /// Queue a YOLO-mode change; it applies the next time the session starts, and only
+    /// canonical snapshots update the row.
+    pub(super) fn set_yolo_for(&mut self, id: String, yolo: bool) -> anyhow::Result<()> {
+        self.session_feed.submit(
+            id,
+            crate::daemon::SessionMutation::Yolo(crate::daemon::UpdateYoloBody { yolo_mode: yolo }),
+        )?;
+        Ok(())
+    }
+
     /// The session the cursor should land on after the cursor's row is
     /// archived away: the nearest non-archived session below the cursor,
     /// else the nearest one above. `None` when no other active session is
