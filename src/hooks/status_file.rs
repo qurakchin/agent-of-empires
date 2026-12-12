@@ -24,6 +24,7 @@ pub(crate) const SESSION_ID_SIDECAR_MAX_AGE: Duration = Duration::from_secs(5 * 
 const STATUS_FILE_READ_CAP: usize = 64;
 const SESSION_ID_FILE_MAX_PAYLOAD: usize = crate::session::capture::MAX_SESSION_ID_LEN + 1;
 const SESSION_ID_FILE_READ_CAP: usize = SESSION_ID_FILE_MAX_PAYLOAD + 1;
+const TITLE_FILE_READ_CAP: usize = 512;
 const ATTENTION_FILE_READ_CAP: usize = 16 * 1024;
 
 /// `<host base>/<instance_id>`. The base is the per-user directory
@@ -218,6 +219,25 @@ pub(crate) fn read_hook_session_id_within(
     }
     let id = std::str::from_utf8(&bytes).ok()?.trim().to_string();
     crate::session::capture::is_valid_session_id(&id).then_some(id)
+}
+
+/// Read the live conversation title published into the instance's hook sidecar
+/// (`title` file), if present and non-empty.
+///
+/// Control characters and newlines are normalized to single spaces; returns
+/// `None` when the file is absent, unreadable, or empty after trimming.
+pub fn read_hook_title(instance_id: &str) -> Option<String> {
+    let dir = dir_guard::open_instance_dir_read_only(instance_id).ok()??;
+    let bytes = dir_guard::read_file_at(dir.as_fd(), "title", TITLE_FILE_READ_CAP).ok()??;
+    let raw = std::str::from_utf8(&bytes).ok()?;
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 /// Read the urgent flag from the hook-written `attention.json`.

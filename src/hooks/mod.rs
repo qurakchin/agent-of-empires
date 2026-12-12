@@ -2,6 +2,7 @@
 //! session ids to per-instance sidecar files. Events per agent are declared in
 //! `crate::agents`; pane reconciliation covers gaps hooks cannot see.
 
+mod antigravity;
 mod codex;
 mod command;
 mod config_io;
@@ -20,6 +21,7 @@ pub(crate) mod test_support;
 
 use std::path::{Path, PathBuf};
 
+pub use antigravity::{install_antigravity_hooks_with_events, uninstall_antigravity_hooks};
 pub use codex::uninstall_codex_hooks;
 pub(crate) use codex::{
     codex_hooks_disabled_at, install_codex_hooks_with_preserved_state, install_codex_json_hooks,
@@ -57,7 +59,7 @@ pub use kiro::{
 pub use status_file::{
     cleanup_hook_status_dir, hook_status_dir, read_hook_observation, read_hook_session_id,
     read_hook_session_id_any_age, read_hook_session_path, read_hook_status, read_hook_status_age,
-    read_hook_urgent, session_id_sidecar_exists,
+    read_hook_title, read_hook_urgent, session_id_sidecar_exists,
 };
 #[cfg(test)]
 pub(crate) use targets::iter_all_hook_targets_in;

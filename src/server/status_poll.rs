@@ -571,7 +571,18 @@ pub(super) async fn status_poll_loop_observed(
                 &supplementary_prev,
                 pane_metadata.as_ref().ok(),
             );
-            (loaded, metadata, live_structured_worker_records(), prev, sessions_cache)
+            let live_title_updates = crate::session::title_sync::collect_live_title_updates(
+                &loaded.instances,
+                pane_metadata.as_ref().ok(),
+            );
+            (
+                loaded,
+                metadata,
+                live_structured_worker_records(),
+                prev,
+                sessions_cache,
+                live_title_updates,
+            )
         })
         .await;
 
@@ -590,7 +601,14 @@ pub(super) async fn status_poll_loop_observed(
             }
         };
         {
-            let (mut loaded, metadata, live_worker_records, prev, returned_cache) = updated;
+            let (
+                mut loaded,
+                metadata,
+                live_worker_records,
+                prev,
+                returned_cache,
+                live_title_updates,
+            ) = updated;
             sessions_cache = returned_cache;
             let instances = &mut loaded.instances;
             let unread_enabled = crate::session::unread_enabled();
@@ -630,8 +648,19 @@ pub(super) async fn status_poll_loop_observed(
                     tracing::error!(target: "server.status", %error, "terminal snapshot publication failed");
                 }
             }
+            let mut live_synced_ids = std::collections::HashSet::new();
+            for update in live_title_updates {
+                live_synced_ids.insert(update.instance_id.clone());
+                state.runtime.work.spawn(
+                    "server.live_title_sync",
+                    crate::session::title_sync::apply_live_title_update(state.clone(), update),
+                );
+            }
             for change in changes {
-                if change.old == Status::Running && change.new == Status::Idle {
+                if change.old == Status::Running
+                    && change.new == Status::Idle
+                    && !live_synced_ids.contains(&change.instance_id)
+                {
                     let candidate = {
                         let instances = state.instances.read().await;
                         instances

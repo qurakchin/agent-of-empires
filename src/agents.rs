@@ -289,6 +289,9 @@ pub enum HookIdentityField {
     /// Delegated subagents (`platform: subagent`) and side tasks (`bg_`, `preview_` ids) fire
     /// the same hooks from the same process with their own ids.
     HermesForegroundSessionId,
+    /// Antigravity (`agy`) hook payload's `conversationId` (or `conversation_id`), rejecting
+    /// subagent payloads (`isSubagent: true` or non-empty `parentConversationId`).
+    AntigravityConversationId,
 }
 
 /// Tool names borrowed from a built-in table or from a plugin declaration.
@@ -401,6 +404,7 @@ pub enum SidecarFormat {
     HermesYaml,
     KiroJson,
     KimiToml,
+    AntigravityJson,
 }
 
 pub struct AgentDef<'a> {
@@ -566,6 +570,21 @@ pub(crate) const KIMI_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
     sidecar("PermissionResult", HookStatus::Running),
     sidecar("Stop", HookStatus::Idle),
     sidecar("StopFailure", HookStatus::Idle),
+];
+
+pub(crate) const ANTIGRAVITY_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("SessionStart", HookStatus::Idle)
+    },
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("PreInvocation", HookStatus::Running)
+    },
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("Stop", HookStatus::Idle)
+    },
 ];
 
 const fn session_support(
@@ -902,6 +921,24 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["agy"],
         yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
         detect_status: status_detection::detect_antigravity_status,
+        sidecar_hooks: Some(SidecarHooks {
+            host_config_subpath: ".gemini/config/hooks.json",
+            sandbox_config_subpath: ".gemini/config/hooks.json",
+            install: crate::hooks::install_antigravity_hooks_with_events,
+            uninstall: crate::hooks::uninstall_antigravity_hooks,
+            post_install_host: None,
+            selected_agent_hooks: None,
+            format: SidecarFormat::AntigravityJson,
+            events: ANTIGRAVITY_SIDECAR_EVENTS,
+            sibling_settings: &[],
+            post_install_note: None,
+        }),
+        session_support: session_support(
+            ResumeStrategy::Flag("--resume"),
+            SessionCaptureBackend::HookSidecar,
+            SessionCaptureContext::PaneScoped,
+            SessionCaptureContext::PaneScoped,
+        ),
         display_name: "Antigravity CLI",
         ..agent(
             "antigravity",
@@ -2014,6 +2051,7 @@ mod tests {
                 "claude" | "codex" => Some(HookIdentityField::SessionId),
                 "cursor" => Some(HookIdentityField::ConversationIdOrSessionId),
                 "hermes" => Some(HookIdentityField::HermesForegroundSessionId),
+                "antigravity" => Some(HookIdentityField::AntigravityConversationId),
                 _ => None,
             };
             let hook_fields = agent

@@ -244,6 +244,7 @@ pub(crate) fn identity_field_name(field: HookIdentityField) -> &'static str {
         HookIdentityField::SessionId => "session-id",
         HookIdentityField::ConversationIdOrSessionId => "conversation-id-or-session-id",
         HookIdentityField::HermesForegroundSessionId => "hermes-foreground-session-id",
+        HookIdentityField::AntigravityConversationId => "antigravity-conversation-id",
     }
 }
 
@@ -313,6 +314,9 @@ fn hook_command_session_id_sandbox(
         }
         HookIdentityField::HermesForegroundSessionId => {
             r#"if (.extra.platform=="cli" or .extra.platform=="tui") and (.session_id|type)=="string" and (.session_id|test("^[0-9]{8}_[0-9]{6}_[0-9a-f]+$")) then .session_id else empty end"#
+        }
+        HookIdentityField::AntigravityConversationId => {
+            r#"if (.isSubagent==true or .is_subagent==true or ((.parentConversationId|type)=="string" and (.parentConversationId|length)>0) or ((.parent_conversation_id|type)=="string" and (.parent_conversation_id|length)>0)) then empty elif (.conversationId|type)=="string" then .conversationId elif (.conversation_id|type)=="string" then .conversation_id else empty end"#
         }
     };
     format!(

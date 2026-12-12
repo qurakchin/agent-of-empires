@@ -1,0 +1,20 @@
+name: Fork Build Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (empty keeps Cargo.toml)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-binaries.yml
+    with:
+      ref: ${{ github.ref }}
+      version: ${{ inputs.version }}
