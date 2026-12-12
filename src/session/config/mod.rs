@@ -1445,6 +1445,19 @@ pub struct SessionConfig {
     )]
     pub name_agent_session: bool,
 
+    /// Follow live conversation title changes reported by the agent (via AoE's hook
+    /// sidecar `title` file or tmux `#{pane_title}`, stripping wrapper status prefixes)
+    /// while the session still has a default civilization name or an auto-synced title.
+    /// Freezes once you manually rename the session in AoE.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Sync title from the Agent",
+        widget = "toggle",
+        category = "Agents",
+        summary = "Automatically update default-named Sessions when the Agent renames or switches conversations. Freezes once you rename the Session in AoE."
+    )]
+    pub sync_agent_title: bool,
+
     /// Override Smart Session Rename for scratch sessions specifically, since they have no repo
     /// path to key a per-project override on the way a registered project does.
     #[serde(default)]
@@ -2322,6 +2335,7 @@ impl Default for SessionConfig {
             conversation_summary: false,
             smart_rename: true,
             name_agent_session: false,
+            sync_agent_title: true,
             scratch_smart_rename: ScratchSmartRenameMode::default(),
             smart_rename_agent: String::new(),
             smart_rename_model: HashMap::new(),

@@ -294,6 +294,9 @@ pub enum HookIdentityField {
     HermesForegroundSessionId,
     /// `rootConversationId`: a subagent's hooks name the top-level conversation with it.
     RootConversationId,
+    /// Antigravity (`agy`) hook payload's `conversationId` (or `conversation_id`), rejecting
+    /// subagent payloads (`isSubagent: true` or non-empty `parentConversationId`).
+    AntigravityConversationId,
 }
 
 /// Tool names borrowed from a built-in table or from a plugin declaration.
@@ -408,6 +411,7 @@ pub enum SidecarFormat {
     HermesYaml,
     KiroJson,
     KimiToml,
+    AntigravityJson,
 }
 
 /// The native argv a managed conversation may carry. Backend rules in
@@ -659,6 +663,21 @@ pub(crate) const KIMI_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
     sidecar("PermissionResult", HookStatus::Running),
     sidecar("Stop", HookStatus::Idle),
     sidecar("StopFailure", HookStatus::Idle),
+];
+
+pub(crate) const ANTIGRAVITY_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("SessionStart", HookStatus::Idle)
+    },
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("PreInvocation", HookStatus::Running)
+    },
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("Stop", HookStatus::Idle)
+    },
 ];
 
 const fn session_support(
@@ -2498,6 +2517,7 @@ mod tests {
                 "claude" | "codex" => Some(HookIdentityField::SessionId),
                 "cursor" => Some(HookIdentityField::ConversationIdOrSessionId),
                 "hermes" => Some(HookIdentityField::HermesForegroundSessionId),
+                "antigravity" => Some(HookIdentityField::AntigravityConversationId),
                 _ => None,
             };
             let hook_fields = agent

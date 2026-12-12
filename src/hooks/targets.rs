@@ -404,6 +404,9 @@ pub(crate) fn has_aoe_marker(target: &HookTarget) -> bool {
             }),
             SidecarFormat::HermesYaml => hermes_config_has_aoe_marker(&content),
             SidecarFormat::KiroJson => json_hook_entries(&content).any(|e| json_command_is_aoe(&e)),
+            SidecarFormat::AntigravityJson => {
+                super::antigravity::antigravity_hooks_has_aoe_marker(&content)
+            }
         },
     }
 }

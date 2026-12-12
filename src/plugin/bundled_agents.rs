@@ -78,6 +78,27 @@ static ANTIGRAVITY: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&ANTIGRAVITY_MANIFEST.agent_integrations[0], false)
         .expect("bundled Antigravity fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_antigravity_status;
+    definition.sidecar_hooks = Some(crate::agents::SidecarHooks {
+        host_config_subpath: ".gemini/config/hooks.json",
+        sandbox_config_subpath: ".gemini/config/hooks.json",
+        install: crate::hooks::install_antigravity_hooks_with_events,
+        uninstall: crate::hooks::uninstall_antigravity_hooks,
+        post_install_host: None,
+        selected_agent_hooks: None,
+        format: crate::agents::SidecarFormat::AntigravityJson,
+        events: crate::agents::ANTIGRAVITY_SIDECAR_EVENTS,
+        sibling_settings: &[],
+        post_install_note: None,
+    });
+    definition.session_support = Some(SessionSupport {
+        resume: ResumeStrategy::Flag("--resume"),
+        capture: Some(SessionCaptureSpec {
+            backend: SessionCaptureBackend::HookSidecar,
+            host: SessionCaptureContext::PaneScoped,
+            sandbox: SessionCaptureContext::PaneScoped,
+            preassign: false,
+        }),
+    });
     definition
 });
 
