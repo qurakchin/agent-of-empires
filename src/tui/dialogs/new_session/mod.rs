@@ -1133,7 +1133,7 @@ impl NewSessionDialog {
         };
         let declared = probe.declared_agent_in(&config);
         probe.expects_shell_with(declared.as_ref())
-            || !probe.launches_agent_itself_with(|| declared)
+            || !probe.accepts_initial_prompt_with(|| declared)
     }
 
     pub fn selected_tool(&self) -> &str {

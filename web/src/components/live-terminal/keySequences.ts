@@ -73,10 +73,29 @@ export function specialKeySequence(e: TerminalKeyLike): string | null {
   }
 }
 
-/** The ^A..^Z control code for a letter, or null for anything else. */
+/** The ^@..^_ C0 control code for ASCII 64..95 (`@`, `A`..`Z`, `[`, `\`, `]`, `^`, `_`), or null. */
 export function controlCode(key: string): string | null {
+  if (key.length !== 1) return null;
   const code = key.toUpperCase().charCodeAt(0);
-  return key.length === 1 && code >= 65 && code <= 90 ? String.fromCharCode(code - 64) : null;
+  return code >= 64 && code <= 95 ? String.fromCharCode(code - 64) : null;
+}
+
+const CTRL_PHYSICAL_KEY: Record<string, string> = {
+  BracketLeft: "[",
+  Backslash: "\\",
+  BracketRight: "]",
+};
+
+/**
+ * Resolves a hardware Ctrl chord to its C0 control byte, falling back to physical bracket/backslash
+ * keys when an IME remaps `e.key` (e.g. Chinese `】` or `"Process"` on `BracketRight`).
+ */
+export function controlCodeFromKeyEvent(e: { key: string; code: string; shiftKey: boolean }): string | null {
+  const direct = controlCode(e.key);
+  if (direct != null) return direct;
+  if (e.shiftKey) return null;
+  const mapped = CTRL_PHYSICAL_KEY[e.code];
+  return mapped ? controlCode(mapped) : null;
 }
 
 /** Backslash-escapes whitespace and backslashes, as terminal drag-and-drop does. */

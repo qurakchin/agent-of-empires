@@ -461,6 +461,23 @@ impl Instance {
         })
     }
 
+    /// Whether automatic initial prompt delivery can target this row: either it
+    /// launches the agent itself, or it uses a known transparent wrapper (`zcc`,
+    /// `zagy`, `zoc`) that preserves the underlying agent's ready markers and
+    /// input box.
+    pub(crate) fn accepts_initial_prompt(&self) -> bool {
+        self.accepts_initial_prompt_with(|| self.declared_agent())
+    }
+
+    /// As [`Self::accepts_initial_prompt`], with the caller's declaration lookup.
+    pub(crate) fn accepts_initial_prompt_with(
+        &self,
+        declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
+        self.launches_agent_itself_with(declared)
+            || crate::agents::is_transparent_agent_wrapper(&self.tool, &self.command)
+    }
+
     fn declared_session_support(
         &self,
         sandboxed: bool,

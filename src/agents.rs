@@ -97,6 +97,26 @@ pub fn is_always_yolo(name: &str) -> bool {
         .is_some_and(YoloMode::always_on)
 }
 
+/// Whether `command` is a known transparent PTY wrapper for `tool` that preserves
+/// the underlying agent's terminal UI, ready markers, and input box.
+pub(crate) fn is_transparent_agent_wrapper(tool: &str, command: &str) -> bool {
+    let Some(first) = command.split_whitespace().next() else {
+        return false;
+    };
+    let Some(base) = std::path::Path::new(first)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        (tool, base),
+        ("claude", "zcc" | "zcc.py")
+            | ("antigravity", "zagy" | "zagy.py")
+            | ("opencode", "zoc" | "zoc.py")
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeStrategy<'a> {
     Flag(&'a str),
