@@ -325,6 +325,12 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
             return true;
         }
     }
+    if launched
+        .as_deref()
+        .is_some_and(|cmd| crate::agents::is_transparent_agent_wrapper(tool, cmd))
+    {
+        return true;
+    }
     // The program the agent is built to run. A plugin agent stands in for the
     // built-in table, so its declaration is the only place its command can come from.
     let own: String = match crate::agents::get_agent(tool) {
@@ -1292,6 +1298,40 @@ mod tests {
             .load_with_groups()
             .unwrap();
         assert!(rows.is_empty(), "a refused prompt stored a row");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn transparent_agent_wrappers_are_deliverable_with_initial_prompt() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().to_str().unwrap();
+        for (tool, cmd, deliverable) in [
+            ("claude", "zcc", true),
+            ("claude", "/Users/foo/bin/zcc", true),
+            ("antigravity", "zagy", true),
+            ("opencode", "zoc", true),
+            ("claude", "zagy", false),
+            ("claude", "/tmp/wrapper.sh", false),
+        ] {
+            let args = parse_add(&[
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                tool,
+                "--cmd-override",
+                cmd,
+                "--prompt",
+                "go",
+            ])
+            .unwrap();
+            assert_eq!(
+                super::terminal_prompt_is_deliverable("default", &args),
+                deliverable,
+                "tool={tool} cmd={cmd}"
+            );
+        }
     }
 
     #[test]

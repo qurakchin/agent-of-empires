@@ -364,6 +364,24 @@ mod tests {
             Status::Idle,
             "the same capture without the title is what the CLI used to report"
         );
+        assert_eq!(
+            detect_via_manifest(
+                "claude",
+                idle_screen,
+                "\u{2836}\u{2836}0\u{273B} Works",
+                None
+            ),
+            Status::Idle,
+            "zcc idle braille prefix must not count as working"
+        );
+        let approval_screen =
+            "Do you want to proceed?\n\u{276F} 1. Yes\n\u{2500}\u{2500}\u{2500}\n\u{276F} \n\u{2500}\u{2500}\u{2500}\n  \u{23F5}\u{23F5} auto mode on"
+                .to_string();
+        assert_eq!(
+            detect_via_manifest("claude", &approval_screen, "\u{2807}0\u{273B} Works", None),
+            Status::Waiting,
+            "approval prompt must beat animated zcc osc_title_working"
+        );
     }
 
     #[test]
@@ -1422,6 +1440,7 @@ path: /workspace/secrets.env
             &[
                 "processing request\nesc to interrupt",
                 "⠋ Thinking about your request",
+                "⣾  Running command... 1s\nesc to cancel",
                 "\
   Applying patch to src/session/instance.rs
 

@@ -4499,7 +4499,7 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
     // would run it as a command. A plugin launch stores its declared command, so
     // it is the agent's own program, not an override.
     anyhow::ensure!(
-        !instance.expects_shell() && instance.launches_agent_itself(),
+        !instance.expects_shell() && instance.accepts_initial_prompt(),
         "initial prompts are only typed into a known agent"
     );
     let markers = instance.ready_markers();
