@@ -2553,14 +2553,21 @@ fn encode_named_key(name: &str, app_cursor: bool) -> Vec<u8> {
             }
         }
         _ => {
-            // Single char: `C-<letter>` becomes a C0 control byte, otherwise the char,
+            // Single char: `C-<key>` for `@`, `A..Z`, `[`, `\`, `]`, `^`, `_` becomes a C0
+            // control byte (`0x00..=0x1f`, and `?` -> `0x7f`), otherwise the char,
             // ESC-prefixed for Alt. Shift never reaches here, since plain chars are sent
             // literally with case applied.
             let b = base.as_bytes();
             if b.len() == 1 {
                 let c = b[0];
-                if ctrl && c.is_ascii_alphabetic() {
-                    return meta(vec![c.to_ascii_lowercase() & 0x1f]);
+                if ctrl {
+                    let upper = c.to_ascii_uppercase();
+                    if matches!(upper, b'@'..=b'_') {
+                        return meta(vec![upper - b'@']);
+                    }
+                    if c == b'?' {
+                        return meta(vec![0x7f]);
+                    }
                 }
                 if c.is_ascii_graphic() {
                     return meta(vec![c]);
@@ -2618,6 +2625,14 @@ mod vt_input_encode_tests {
             ("C-Space", false, b"\x00"),
             ("C-c", false, b"\x03"),
             ("C-a", false, b"\x01"),
+            ("C-@", false, b"\x00"),
+            ("C-[", false, b"\x1b"),
+            ("C-\\", false, b"\x1c"),
+            ("C-]", false, b"\x1d"),
+            ("C-^", false, b"\x1e"),
+            ("C-_", false, b"\x1f"),
+            ("C-?", false, b"\x7f"),
+            ("C-M-]", false, b"\x1b\x1d"),
             ("M-x", false, b"\x1bx"),
             ("M-Enter", false, b"\x1b\r"),
         ];

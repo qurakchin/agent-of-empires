@@ -240,6 +240,29 @@ pub fn declared_trust_path(
     host_env: &[String],
     config_dir: Option<&Path>,
 ) -> PathBuf {
+    // Without an explicit CLAUDE_CONFIG_DIR or non-default store, Claude reads
+    // `~/.claude.json` beside `~/.claude/`, matching `resolve_native_execution`.
+    if trust.config_dir_env_var.as_deref() == Some("CLAUDE_CONFIG_DIR")
+        && trust.file == ".claude.json"
+    {
+        let ambient = resolve_config_dir_override("CLAUDE_CONFIG_DIR", host_env).map(PathBuf::from);
+        let store = config_dir
+            .map(Path::to_path_buf)
+            .or_else(|| ambient.clone())
+            .unwrap_or_else(|| home.join(".claude"));
+        let default = crate::session::capture::is_default_claude_store(&store, home);
+        let explicit = crate::session::capture::is_explicit_claude_store_route(
+            &store,
+            home,
+            config_dir,
+            ambient.as_deref(),
+        );
+        return if explicit || !default {
+            store.join(&trust.file)
+        } else {
+            home.join(&trust.file)
+        };
+    }
     config_dir
         .map(Path::to_path_buf)
         .or_else(|| {
@@ -590,6 +613,39 @@ mod tests {
         assert_eq!(
             read_json(&declared)["projects"][project]["hasTrustDialogAccepted"],
             true
+        );
+    }
+
+    #[test]
+    fn declared_trust_path_claude_default_store_matches_launch_routing() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let default_store = home.join(".claude");
+        std::fs::create_dir_all(&default_store).unwrap();
+        let trust = crate::plugin::bundled_agents::definition("claude")
+            .unwrap()
+            .trust
+            .expect("declared trust");
+
+        // Implicit default store writes `~/.claude.json`, not `~/.claude/.claude.json`.
+        assert_eq!(
+            declared_trust_path(trust, home, &[], Some(&default_store)),
+            home.join(".claude.json")
+        );
+
+        // Explicit `CLAUDE_CONFIG_DIR` pointing at `~/.claude` writes inside it.
+        let env = [format!("CLAUDE_CONFIG_DIR={}", default_store.display())];
+        assert_eq!(
+            declared_trust_path(trust, home, &env, Some(&default_store)),
+            default_store.join(".claude.json")
+        );
+
+        // Symlink alias to `~/.claude` counts as an explicit route and writes inside alias.
+        let alias = home.join("claude-alias");
+        std::os::unix::fs::symlink(&default_store, &alias).unwrap();
+        assert_eq!(
+            declared_trust_path(trust, home, &[], Some(&alias)),
+            alias.join(".claude.json")
         );
     }
 
