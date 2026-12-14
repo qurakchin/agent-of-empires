@@ -2636,6 +2636,266 @@ fn dispatch_input(
     }
 }
 
+/// Encode a `TmuxAction` to raw terminal bytes for the persistent-input fast path. It
+/// bypasses tmux's `send-keys` translation, so that translation is reproduced here,
+/// honoring the pane's DECCKM (`app_cursor`) for arrows and nav keys. An empty vec means a
+/// key that cannot be encoded, dropped under the single-writer rule. `Resize` never
+/// reaches here.
+#[cfg(unix)]
+fn encode_action_bytes(action: &TmuxAction, app_cursor: bool) -> Vec<u8> {
+    match action {
+        TmuxAction::Literal(s) => s.clone().into_bytes(),
+        // Already raw control bytes (CR/TAB/ESC, bracketed-paste markers).
+        TmuxAction::HexBytes(bytes) => bytes.clone(),
+        TmuxAction::Named(name) => encode_named_key(name, app_cursor),
+        TmuxAction::NamedRepeat { name, count } => {
+            let one = encode_named_key(name, app_cursor);
+            one.repeat(*count)
+        }
+        // Paste never reaches here: the vt fast path is skipped for it so
+        // tmux can make the bracketed-paste decision.
+        TmuxAction::Paste(_) => Vec::new(),
+        TmuxAction::Resize { .. } => Vec::new(),
+    }
+}
+
+/// Strip tmux modifier prefixes (`C-`, `M-`, `S-`, in any order) off a key
+/// name, returning `(ctrl, alt, shift, base)`.
+#[cfg(unix)]
+fn split_mods(name: &str) -> (bool, bool, bool, &str) {
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    let mut rest = name;
+    loop {
+        if let Some(r) = rest.strip_prefix("C-") {
+            ctrl = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("M-") {
+            alt = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("S-") {
+            shift = true;
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    (ctrl, alt, shift, rest)
+}
+
+/// Encode one tmux key name (`Up`, `C-c`, `S-Up`, `M-x`, `F5`) to terminal bytes. Cursor
+/// and nav keys honor `app_cursor` and the xterm modifier parameter
+/// (`1 + shift + alt*2 + ctrl*4`). Empty vec means unencodable.
+#[cfg(unix)]
+fn encode_named_key(name: &str, app_cursor: bool) -> Vec<u8> {
+    let (ctrl, alt, shift, base) = split_mods(name);
+    let modp = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let has_mod = modp != 1;
+    // ESC-prefix for Alt on the simple (non-CSI) byte forms; CSI forms carry
+    // Alt in `modp` instead.
+    let meta = |v: Vec<u8>| -> Vec<u8> {
+        if alt {
+            let mut out = vec![0x1b];
+            out.extend_from_slice(&v);
+            out
+        } else {
+            v
+        }
+    };
+
+    // Cursor + Home/End: SS3 vs CSI by DECCKM when unmodified; CSI 1;modp when
+    // modified.
+    if let Some(fin) = match base {
+        "Up" => Some(b'A'),
+        "Down" => Some(b'B'),
+        "Right" => Some(b'C'),
+        "Left" => Some(b'D'),
+        "Home" => Some(b'H'),
+        "End" => Some(b'F'),
+        _ => None,
+    } {
+        if has_mod {
+            return format!("\x1b[1;{modp}{}", fin as char).into_bytes();
+        }
+        return if app_cursor {
+            vec![0x1b, b'O', fin]
+        } else {
+            vec![0x1b, b'[', fin]
+        };
+    }
+
+    // Editing block (CSI n ~), modifier as `;modp`, unaffected by DECCKM.
+    // `PageUp`/`PageDown` are accepted alongside tmux's `PPage`/`NPage` because the wheel
+    // and edge-autoscroll paths emit the former; without the alias those keys would encode
+    // to nothing on the VT input path.
+    if let Some(n) = match base {
+        "IC" => Some(2),
+        "DC" => Some(3),
+        "PPage" | "PageUp" => Some(5),
+        "NPage" | "PageDown" => Some(6),
+        _ => None,
+    } {
+        return if has_mod {
+            format!("\x1b[{n};{modp}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        };
+    }
+
+    // Function keys: F1-F4 are SS3 P/Q/R/S (CSI 1;modp X when modified),
+    // F5-F12 are CSI n ~.
+    if let Some(rest) = base.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u8>() {
+            if (1..=4).contains(&n) {
+                let fin = b'P' + (n - 1);
+                return if has_mod {
+                    format!("\x1b[1;{modp}{}", fin as char).into_bytes()
+                } else {
+                    vec![0x1b, b'O', fin]
+                };
+            }
+            let code = match n {
+                5 => 15,
+                6 => 17,
+                7 => 18,
+                8 => 19,
+                9 => 20,
+                10 => 21,
+                11 => 23,
+                12 => 24,
+                _ => return Vec::new(),
+            };
+            return if has_mod {
+                format!("\x1b[{code};{modp}~").into_bytes()
+            } else {
+                format!("\x1b[{code}~").into_bytes()
+            };
+        }
+    }
+
+    match base {
+        "Enter" => meta(vec![b'\r']),
+        "Tab" => meta(vec![b'\t']),
+        "BTab" => b"\x1b[Z".to_vec(),
+        "BSpace" => meta(vec![0x7f]),
+        "Escape" => meta(vec![0x1b]),
+        "Space" => {
+            if ctrl {
+                vec![0] // Ctrl-Space -> NUL
+            } else {
+                meta(vec![b' '])
+            }
+        }
+        _ => {
+            // Single char: `C-<key>` for `@`, `A..Z`, `[`, `\`, `]`, `^`, `_` becomes a C0
+            // control byte (`0x00..=0x1f`, and `?` -> `0x7f`), otherwise the char,
+            // ESC-prefixed for Alt. Shift never reaches here, since plain chars are sent
+            // literally with case applied.
+            let b = base.as_bytes();
+            if b.len() == 1 {
+                let c = b[0];
+                if ctrl {
+                    let upper = c.to_ascii_uppercase();
+                    if matches!(upper, b'@'..=b'_') {
+                        return meta(vec![upper - b'@']);
+                    }
+                    if c == b'?' {
+                        return meta(vec![0x7f]);
+                    }
+                }
+                if c.is_ascii_graphic() {
+                    return meta(vec![c]);
+                }
+            }
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod vt_input_encode_tests {
+    use super::*;
+
+    fn enc(name: &str, app_cursor: bool) -> Vec<u8> {
+        encode_named_key(name, app_cursor)
+    }
+
+    #[test]
+    fn keys_and_actions_encode_to_vt_bytes() {
+        // Only unmodified cursor keys follow DECCKM; modified keys use the CSI modifier
+        // param (1 + shift + 2*alt + 4*ctrl). PageUp/PageDown alias PPage/NPage because the
+        // page-forward paths emit those names.
+        let cases: &[(&str, bool, &[u8])] = &[
+            ("Up", false, b"\x1b[A"),
+            ("Up", true, b"\x1bOA"),
+            ("Down", false, b"\x1b[B"),
+            ("Right", true, b"\x1bOC"),
+            ("Left", false, b"\x1b[D"),
+            ("Home", true, b"\x1bOH"),
+            ("End", false, b"\x1b[F"),
+            ("S-Up", false, b"\x1b[1;2A"),
+            ("S-Up", true, b"\x1b[1;2A"),
+            ("C-Up", false, b"\x1b[1;5A"),
+            ("M-Up", false, b"\x1b[1;3A"),
+            ("C-S-Left", false, b"\x1b[1;6D"),
+            ("PPage", false, b"\x1b[5~"),
+            ("NPage", true, b"\x1b[6~"),
+            ("PageUp", false, b"\x1b[5~"),
+            ("PageDown", false, b"\x1b[6~"),
+            ("C-PageUp", false, b"\x1b[5;5~"),
+            ("DC", false, b"\x1b[3~"),
+            ("S-DC", false, b"\x1b[3;2~"),
+            ("F1", false, b"\x1bOP"),
+            ("F4", false, b"\x1bOS"),
+            ("F5", false, b"\x1b[15~"),
+            ("F12", false, b"\x1b[24~"),
+            ("C-F5", false, b"\x1b[15;5~"),
+            ("Enter", false, b"\r"),
+            ("Tab", false, b"\t"),
+            ("BTab", false, b"\x1b[Z"),
+            ("BSpace", false, b"\x7f"),
+            ("Escape", false, b"\x1b"),
+            ("Space", false, b" "),
+            ("C-Space", false, b"\x00"),
+            ("C-c", false, b"\x03"),
+            ("C-a", false, b"\x01"),
+            ("C-@", false, b"\x00"),
+            ("C-[", false, b"\x1b"),
+            ("C-\\", false, b"\x1c"),
+            ("C-]", false, b"\x1d"),
+            ("C-^", false, b"\x1e"),
+            ("C-_", false, b"\x1f"),
+            ("C-?", false, b"\x7f"),
+            ("C-M-]", false, b"\x1b\x1d"),
+            ("M-x", false, b"\x1bx"),
+            ("M-Enter", false, b"\x1b\r"),
+        ];
+        for &(name, app_cursor, expected) in cases {
+            assert_eq!(
+                enc(name, app_cursor),
+                expected,
+                "{name} app_cursor={app_cursor}"
+            );
+        }
+
+        assert_eq!(
+            encode_action_bytes(&TmuxAction::Literal("hi".into()), false),
+            b"hi"
+        );
+        assert_eq!(
+            encode_action_bytes(
+                &TmuxAction::NamedRepeat {
+                    name: "Up".into(),
+                    count: 3
+                },
+                false
+            ),
+            b"\x1b[A\x1b[A\x1b[A"
+        );
+        // Resize is never pane input -> empty here (handled by the fork path).
+        assert!(encode_action_bytes(&TmuxAction::Resize { cols: 80, rows: 24 }, false).is_empty());
+    }
+}
+
 /// Cap on concurrently in-flight passive-preview send forks. A fast wheel flick fires many
 /// notches, and without a ceiling each would spawn its own detached thread. Eight keeps
 /// scroll responsive, and dropping a notch past that is harmless.
