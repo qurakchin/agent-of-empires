@@ -56,6 +56,10 @@ const TAP_MAX_MS = 350;
 
 const isLink = (target: EventTarget) => !!(target as Element).closest?.("a[href]");
 
+function focusNoScroll(el: HTMLElement | null | undefined) {
+  el?.focus({ preventScroll: true });
+}
+
 export interface MobileLiveTerminalProps {
   readOnly: boolean;
   frame: LiveFrame | null;
@@ -82,7 +86,7 @@ export interface MobileLiveTerminalProps {
   captureWriteAdmission: () => () => boolean;
   /** Takes a plain Tab from either input instead of the pane when it returns true. */
   onTabEscape?: () => boolean;
-  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number) => void;
+  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number, count?: number) => void;
   forwardButton: (
     baseButton: number,
     release: boolean,
@@ -290,6 +294,15 @@ export function MobileLiveTerminal({
     forwardMode: forwardMode && !selectionHeld,
     mouseSgr: frame?.mouseSgr ?? false,
   });
+  // Tracks whether the pane itself is in alt-screen mouse mode regardless of a stale DOM
+  // selection, so mouse wheel/click can clear the selection instead of deadlocking inside
+  // `overflow-hidden`.
+  const rawForwardModeRef = useRef(forwardMode);
+  const shiftSelectingRef = useRef(shiftSelect.pressing);
+  useLayoutEffect(() => {
+    rawForwardModeRef.current = forwardMode;
+    shiftSelectingRef.current = shiftSelect.pressing;
+  }, [forwardMode, shiftSelect.pressing]);
   const forwardGestures = forwardMode && !selectionHeld;
   // Reserved on `forwardMode`, not `forwardGestures`, so a selection never resizes the pane.
   const showScrollbar = settings.showForwardScrollbar && forwardMode && !coarse;
@@ -411,7 +424,7 @@ export function MobileLiveTerminal({
       if (document.activeElement === inputRef.current) return;
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed) return;
-      inputRef.current?.focus();
+      focusNoScroll(inputRef.current);
     },
     [inputRef, readOnly, coarse],
   );
@@ -459,6 +472,9 @@ export function MobileLiveTerminal({
     lineH,
     rowsRef,
     forwardModeRef,
+    rawForwardModeRef,
+    shiftSelectingRef,
+    scrollerRef,
     mouseSgrRef,
     pointerCell,
     inputPaneMiddleRow,
@@ -678,9 +694,10 @@ export function MobileLiveTerminal({
     transientRowHeight,
   ]);
 
-  // Opening the keyboard means typing: return to the live prompt before the viewport shrinks.
+  // Opening the soft keyboard means typing: return to the live prompt before the viewport shrinks.
+  // On desktop (`!coarse`), clicking a normal-screen pane to focus it must NOT yank scrollback to bottom.
   useEffect(() => {
-    if (!keyboardOpen && !focused) return;
+    if (!keyboardOpen && (!coarse || !focused)) return;
     const id = requestAnimationFrame(() => {
       const el = scrollerRef.current;
       if (!el) return;
@@ -691,7 +708,7 @@ export function MobileLiveTerminal({
       syncView();
     });
     return () => cancelAnimationFrame(id);
-  }, [focused, keyboardOpen, forceLiveRef, liveDetachedRef, liveScrollTarget, returnToLive, syncView]);
+  }, [coarse, focused, keyboardOpen, forceLiveRef, liveDetachedRef, liveScrollTarget, returnToLive, syncView]);
 
   // Fast cadence only for the visible, active pane at the live edge.
   useEffect(() => {
@@ -784,7 +801,7 @@ export function MobileLiveTerminal({
       onDragOver={(e) => input.onDragOver(e.nativeEvent)}
       onDrop={(e) => {
         // Like click-to-type, a touch device keeps its keyboard closed.
-        if (input.onDrop(e.nativeEvent) && !coarse) inputRef.current?.focus();
+        if (input.onDrop(e.nativeEvent) && !coarse) focusNoScroll(inputRef.current);
       }}
     >
       <div

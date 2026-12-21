@@ -367,6 +367,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         file_watch,
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        vt_hub: Arc::new(super::vt_hub::VtHub::new()),
     };
     configure(&mut state);
     let state = Arc::new(state);

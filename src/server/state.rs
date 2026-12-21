@@ -431,6 +431,8 @@ pub struct AppState {
     /// at startup and by the profile create / delete REST handlers.
     pub(crate) disk_watch_handles:
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, DiskWatchEntry>>>,
+    /// Single daemon-owned warm cache and owner-change notifier for live `VtChannel`s.
+    pub(crate) vt_hub: Arc<super::vt_hub::VtHub>,
 }
 
 impl AppState {

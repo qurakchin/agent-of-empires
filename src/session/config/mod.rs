@@ -4589,6 +4589,110 @@ pub(super) fn read_optional_config(path: &Path, read: ReadFile) -> Result<Option
     }
 }
 
+#[cfg(unix)]
+fn file_stamp_key(path: &Path) -> Option<(PathBuf, u64, i128, i128, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mtime_ns = (meta.mtime() as i128)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.mtime_nsec() as i128);
+    let ctime_ns = (meta.ctime() as i128)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.ctime_nsec() as i128);
+    Some((canon, meta.ino(), mtime_ns, ctime_ns, meta.len()))
+}
+
+#[cfg(not(unix))]
+fn file_stamp_key(path: &Path) -> Option<(PathBuf, u64, i128, i128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    Some((canon, 0, mtime_ns, 0, meta.len()))
+}
+
+pub(super) type FileStamp = Option<(PathBuf, u64, i128, i128, u64)>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ConfigCacheKey {
+    config_path: PathBuf,
+    config_stamp: FileStamp,
+    state_stamp: FileStamp,
+    env_fingerprint: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ResolvedConfigCacheKey {
+    profile: String,
+    global: ConfigCacheKey,
+    profile_stamp: FileStamp,
+}
+
+pub(super) fn config_env_fingerprint() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            matches!(k.as_str(), "HOME" | "XDG_CONFIG_HOME")
+                || k.starts_with("AGENT_OF_EMPIRES_")
+                || k.starts_with("AOE_")
+        })
+        .collect();
+    vars.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    vars.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(super) fn config_cache_key_for_default() -> Option<ConfigCacheKey> {
+    let cfg_path = config_path().ok()?;
+    let st_path = state_path().ok()?;
+    Some(ConfigCacheKey {
+        config_stamp: file_stamp_key(&cfg_path),
+        state_stamp: file_stamp_key(&st_path),
+        config_path: cfg_path,
+        env_fingerprint: config_env_fingerprint(),
+    })
+}
+
+pub(super) fn resolved_cache_key(profile: &str) -> Option<ResolvedConfigCacheKey> {
+    let global = config_cache_key_for_default()?;
+    let profile_path = crate::session::get_profile_dir_path(profile)
+        .ok()?
+        .join("config.toml");
+    Some(ResolvedConfigCacheKey {
+        profile: profile.to_string(),
+        global,
+        profile_stamp: file_stamp_key(&profile_path),
+    })
+}
+
+fn global_config_cache() -> &'static Mutex<HashMap<ConfigCacheKey, Config>> {
+    static CACHE: OnceLock<Mutex<HashMap<ConfigCacheKey, Config>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn resolved_config_cache() -> &'static Mutex<HashMap<ResolvedConfigCacheKey, Config>> {
+    static CACHE: OnceLock<Mutex<HashMap<ResolvedConfigCacheKey, Config>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear all in-process global and profile-resolved config caches after any save.
+pub(crate) fn invalidate_config_cache() {
+    global_config_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    resolved_config_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
 impl Config {
     /// Read config.toml without the obsolete inline app_state table.
     fn load_raw_table() -> Result<toml::Table> {
@@ -4610,6 +4714,37 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
+        #[cfg(not(test))]
+        {
+            return Self::load_cached();
+        }
+        #[cfg(test)]
+        Self::load_via(&read_file)
+    }
+
+    pub(super) fn load_cached() -> Result<Self> {
+        if let Some(key) = config_cache_key_for_default() {
+            if let Some(cached) = global_config_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&key)
+                .cloned()
+            {
+                return Ok(cached);
+            }
+            let loaded = Self::load_via(&read_file)?;
+            // Only populate the cache if the file/env stamp did not change mid-load.
+            if config_cache_key_for_default().as_ref() == Some(&key) {
+                let mut cache = global_config_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.len() >= 16 {
+                    cache.clear();
+                }
+                cache.insert(key, loaded.clone());
+            }
+            return Ok(loaded);
+        }
         Self::load_via(&read_file)
     }
 
@@ -4675,6 +4810,16 @@ impl Config {
     /// instead of propagating the error.
     pub fn load_or_warn() -> Self {
         match Self::load() {
+            Ok(config) => config,
+            Err(e) => {
+                tracing::warn!(target: "session.store", "Failed to load global config, using defaults: {e}");
+                Config::default()
+            }
+        }
+    }
+
+    pub fn load_cached_or_warn() -> Self {
+        match Self::load_cached() {
             Ok(config) => config,
             Err(e) => {
                 tracing::warn!(target: "session.store", "Failed to load global config, using defaults: {e}");
@@ -4750,6 +4895,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     table.remove("app_state");
     let content = toml::to_string_pretty(&table)?;
     super::atomic_write(&config_path()?, content.as_bytes())?;
+    invalidate_config_cache();
 
     Ok(result)
 }
@@ -4796,7 +4942,10 @@ pub fn update_app_state<R>(f: impl FnOnce(&mut AppStateConfig) -> R) -> Result<R
         |state| -> std::result::Result<R, std::convert::Infallible> { Ok(f(state)) },
     )?;
     match outcome {
-        Ok((result, _)) => Ok(result),
+        Ok((result, _)) => {
+            invalidate_config_cache();
+            Ok(result)
+        }
         Err(never) => match never {},
     }
 }
@@ -6331,5 +6480,63 @@ mod tests {
         assert!(cfg.systemd.survive_daemon_restart);
         assert_eq!(cfg.systemd.memory_max, None);
         assert_eq!(cfg.systemd.tasks_max, 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_cache_hits_misses_on_disk_edit_and_invalidates_on_save() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        fs::create_dir_all(get_app_dir().unwrap()).unwrap();
+        invalidate_config_cache();
+
+        let cfg_file = config_path().unwrap();
+        fs::write(&cfg_file, "default_profile = \"alpha\"\n").unwrap();
+
+        let first = Config::load_cached().unwrap();
+        assert_eq!(first.default_profile, "alpha");
+        let second = Config::load_cached().unwrap();
+        assert_eq!(second.default_profile, "alpha");
+        assert!(
+            !global_config_cache().lock().unwrap().is_empty(),
+            "global config cache should be populated after load_cached"
+        );
+
+        // Direct external edit with different content/length must miss the cache.
+        fs::write(&cfg_file, "default_profile = \"beta-longer\"\n").unwrap();
+        let after_edit = Config::load_cached().unwrap();
+        assert_eq!(after_edit.default_profile, "beta-longer");
+
+        // Warm profile-resolved cache as well.
+        let resolved_before = super::profile_config::resolve_config_cached("default").unwrap();
+        assert_eq!(resolved_before.default_profile, "beta-longer");
+        assert!(!resolved_config_cache().lock().unwrap().is_empty());
+
+        // update_config must clear both caches and expose the new value immediately.
+        update_config(|c| c.default_profile = "gamma".to_string()).unwrap();
+        assert!(global_config_cache().lock().unwrap().is_empty());
+        assert!(resolved_config_cache().lock().unwrap().is_empty());
+        assert_eq!(Config::load_cached().unwrap().default_profile, "gamma");
+        assert_eq!(
+            super::profile_config::resolve_config_cached("default")
+                .unwrap()
+                .default_profile,
+            "gamma"
+        );
+
+        // save_profile_config must invalidate caches and reflect immediately.
+        let mut pcfg = super::profile_config::ProfileConfig::default();
+        pcfg.overrides.insert(
+            "session".to_string(),
+            serde_json::json!({ "click_action": "select_only" }),
+        );
+        super::profile_config::save_profile_config("default", &pcfg).unwrap();
+        assert!(resolved_config_cache().lock().unwrap().is_empty());
+        assert_eq!(
+            super::profile_config::resolve_config_cached("default")
+                .unwrap()
+                .session
+                .click_action,
+            ClickAction::SelectOnly
+        );
     }
 }

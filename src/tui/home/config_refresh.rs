@@ -120,11 +120,11 @@ impl HomeView {
         self.agent_clipboard_forward =
             config.tmux.clipboard != crate::session::config::TmuxSettingMode::Disabled;
         self.vt_live_enabled = config.tmux.vt_live;
+        self.profile_default_attach_mode = config.session.default_attach_mode;
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
-            worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
+            worker.set_clipboard_capture_enabled(self.preview_clipboard_capture_enabled());
         }
-        self.profile_default_attach_mode = config.session.default_attach_mode;
         self.idle_decay_window =
             crate::tui::styles::idle_decay_window(config.theme.idle_decay_minutes);
         crate::session::set_unread_enabled(config.session.unread_indicator);

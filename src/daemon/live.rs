@@ -54,6 +54,18 @@ pub struct LivePaneMeta {
     /// transport cannot tell (a composited split window).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wrapped: Vec<u32>,
+    /// Optional pane width in columns (populated for `client=tui` streams).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub cols: Option<u16>,
+    /// Optional hardware cursor visibility (populated for `client=tui` streams).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub cursor_visible: Option<bool>,
+    /// Optional any-event mouse tracking DEC 1003 flag (populated for `client=tui` streams).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub mouse_all: Option<bool>,
 }
 
 /// Why a connection is on the capture fallback, when the daemon can say.
@@ -179,6 +191,14 @@ pub enum LiveClientMessage {
         #[serde(default)]
         submit: bool,
     },
+    /// Release this client's size-owner lock without closing the live stream.
+    #[serde(rename = "release")]
+    Release,
+    /// Send passive mouse wheel/hover/click bytes (base64) through the daemon's
+    /// pipe-pane without claiming or stealing `size_owner`. Honored only for
+    /// non-read-only `client=tui` connections.
+    #[serde(rename = "passive_input")]
+    PassiveInput { bytes_b64: String },
 }
 
 /// The dashboard's copy of the wire, in declaration order.
@@ -225,6 +245,9 @@ mod tests {
                 top: 0,
             }),
             wrapped: vec![0, 5],
+            cols: None,
+            cursor_visible: None,
+            mouse_all: None,
         }
     }
 

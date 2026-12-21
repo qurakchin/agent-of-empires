@@ -256,6 +256,23 @@ impl HomeView {
         })
     }
 
+    /// Whether any interactive background action or reload kick is awaiting poll
+    /// on the main TUI event loop (Enter/attach, create, restart, daemon launch,
+    /// sandbox store move, structured preview mount, config reload).
+    pub(in crate::tui) fn has_pending_async_work(&self) -> bool {
+        self.pending_native_attachment.is_some()
+            || self.pending_creation.is_some()
+            || !self.restart_in_flight.is_empty()
+            || self.pending_dashboard_launch.is_some()
+            || self.pending_legacy_tool_preparation.is_some()
+            || self.structured_preview_pending
+            || self.store_move_status_line().is_some()
+            || self
+                .config_watch
+                .dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Index of the first `flat_items` row that belongs to the pinned bottom
     /// shelf (the Suggested row and the synthetic Archived / Trash sections), or
     /// `None` when none is present. The shelf is always a contiguous suffix:

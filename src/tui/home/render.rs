@@ -2918,16 +2918,31 @@ impl HomeView {
         self.preview_worker_pulse = observation;
         stalled
     }
+    /// Whether the TUI should attach a live `tmux pipe-pane` (VT grid or OSC 52 observer).
+    /// Under `AttachMode::Tmux`, browsing stays on lightweight snapshot previews with zero
+    /// `pipe-pane` calls so Web UI keeps exclusive ownership (#4161) and row switches stay
+    /// instant; entering `live_send` temporarily opts back in.
+    pub(super) fn tui_wants_live_pipe(&self) -> bool {
+        self.profile_default_attach_mode != crate::session::AttachMode::Tmux
+            || self.live_send.is_some()
+    }
     /// Whether the preview of `target` may read through the VT pipe. Shell terminals and
     /// a pane another surface took over use capture-pane; the latter lets the new owner
     /// arm the pipe, which this process's lease would otherwise hold.
     pub(super) fn preview_vt_enabled(&self, target: Option<&str>) -> bool {
         self.vt_live_enabled
+            && self.tui_wants_live_pipe()
             && !matches!(self.view_mode, ViewMode::Terminal)
             && self
                 .live_takeover
                 .as_ref()
                 .is_none_or(|taken| Some(taken.tmux_name.as_str()) != target)
+    }
+    /// Whether the raw OSC 52 observer may arm a `pipe-pane` for clipboard forwarding.
+    /// Gated by `tui_wants_live_pipe()` so TUI browsing under `AttachMode::Tmux` never
+    /// competes with Web UI over a pane's single `pipe-pane` slot.
+    pub(super) fn preview_clipboard_capture_enabled(&self) -> bool {
+        self.agent_clipboard_forward && self.tui_wants_live_pipe()
     }
 
     /// Point the capture worker at `desired` (the displayed pane's tmux session) and
@@ -2958,19 +2973,29 @@ impl HomeView {
             // repaint can expose a PROMPT_EOL_MARK to a pipe-pane seed, producing a false
             // frame before the grid reconciles. Slower, but no seed handoff.
             worker.set_vt_enabled(self.preview_vt_enabled(desired.as_deref()));
-            worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
+            worker.set_clipboard_capture_enabled(self.preview_clipboard_capture_enabled());
             self.preview_capture_worker = Some(worker);
         }
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_native_input_lease(self.session_feed.native_input_lease());
+            worker.set_daemon_endpoint(self.session_feed.daemon_endpoint());
         }
         let pinned = self
             .live_send_worker
             .as_ref()
             .and_then(live_send::LiveSendWorker::pinned_identity)
             .filter(|_| live);
+        let daemon_session_id = if matches!(self.view_mode, ViewMode::Structured) {
+            self.selected_session.clone()
+        } else {
+            None
+        };
         let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
-            worker.set_target(desired.as_deref().unwrap_or_default(), pinned)
+            worker.set_target_with_session(
+                desired.as_deref().unwrap_or_default(),
+                daemon_session_id.as_deref(),
+                pinned,
+            )
         });
         if retargeted || self.preview_capture_target != desired {
             let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {
@@ -3020,7 +3045,7 @@ impl HomeView {
             worker.set_live(live);
             worker.set_forward_empty(forward_empty);
             worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
-            worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
+            worker.set_clipboard_capture_enabled(self.preview_clipboard_capture_enabled());
         }
     }
 

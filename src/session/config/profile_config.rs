@@ -162,6 +162,7 @@ pub fn save_profile_config(profile: &str, config: &ProfileConfig) -> Result<()> 
     let path = get_profile_config_path(profile)?;
     let content = toml::to_string_pretty(config)?;
     crate::session::atomic_write(&path, content.as_bytes())?;
+    super::invalidate_config_cache();
     Ok(())
 }
 
@@ -221,6 +222,37 @@ thread_local! {
 
 /// Load effective config for a profile (global + profile overrides merged)
 pub fn resolve_config(profile: &str) -> Result<Config> {
+    #[cfg(not(test))]
+    {
+        return resolve_config_cached(profile);
+    }
+    #[cfg(test)]
+    resolve_config_via(profile, &super::read_file)
+}
+
+pub(super) fn resolve_config_cached(profile: &str) -> Result<Config> {
+    if let Some(key) = super::resolved_cache_key(profile) {
+        if let Some(cached) = super::resolved_config_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let resolved = resolve_config_via(profile, &super::read_file)?;
+        // Only populate the cache if the file/env stamp did not change mid-load.
+        if super::resolved_cache_key(profile).as_ref() == Some(&key) {
+            let mut cache = super::resolved_config_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.insert(key, resolved.clone());
+        }
+        return Ok(resolved);
+    }
     resolve_config_via(profile, &super::read_file)
 }
 

@@ -1283,6 +1283,7 @@ pub(crate) async fn start_server(
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        vt_hub: Arc::new(super::vt_hub::VtHub::new()),
     });
     state.session_service.bind_native_state(&state);
 
@@ -1448,6 +1449,7 @@ pub(crate) async fn start_server(
         });
 
     super::systemd_reconcile::spawn(state.clone());
+    super::vt_hub::spawn_reaper(Arc::clone(&state.vt_hub), state.shutdown.clone());
 
     let maintenance_state = state.clone();
     state

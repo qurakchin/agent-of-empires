@@ -61,7 +61,20 @@ pub(super) async fn build_disk_watch_entry(
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     ev = rx.recv() => match ev {
-                        Some(_) => signal.notify_one(),
+                        Some(event) => {
+                            if event.kind == crate::file_watch::FileEventKind::Upserted
+                                && crate::session::should_suppress_disk_watch_echo(&event.path)
+                            {
+                                tracing::trace!(
+                                    target: "server.file_watch",
+                                    profile = %profile,
+                                    path = %event.path.display(),
+                                    "suppressed self-write echo"
+                                );
+                                continue;
+                            }
+                            signal.notify_one();
+                        }
                         None => break,
                     }
                 }

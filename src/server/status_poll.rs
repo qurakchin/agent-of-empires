@@ -104,7 +104,8 @@ pub(super) async fn flush_passive_transition_writes(
         let storage_profile = profile.clone();
         let transition = transition.clone();
         let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let storage = crate::session::Storage::open(&storage_profile, file_watch)?;
+            let mut storage = crate::session::Storage::open(&storage_profile, file_watch)?;
+            storage.set_suppress_self_watch_echo(true);
             transition.update_with_snapshot(&storage, |insts, _| {
                 for inst in insts.iter_mut() {
                     if inst.is_structured() {
@@ -440,6 +441,47 @@ pub(super) async fn status_poll_loop(
     .await;
 }
 
+const STATUS_POLL_BASE_SUBSCRIBED_MS: u64 = 1_000;
+const STATUS_POLL_SLOW_TICK_MS: u64 = 200;
+const STATUS_POLL_FAST_TICK_MS: u64 = 120;
+const STATUS_POLL_STEP_UP_MS: u64 = 500;
+const STATUS_POLL_STEP_DOWN_MS: u64 = 250;
+const STATUS_POLL_MAX_BACKOFF_MS: u64 = 2_500;
+const STATUS_POLL_SLOW_STREAK_TRIGGER: u8 = 2;
+
+fn status_poll_base_subscribed_ms() -> u64 {
+    std::env::var("AOE_STATUS_POLL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(250, 5_000))
+        .unwrap_or(STATUS_POLL_BASE_SUBSCRIBED_MS)
+}
+
+/// Hysteresis backoff for `status_poll_loop`: require 2 consecutive slow ticks
+/// before stepping up (so a single swap hiccup doesn't jump to max delay),
+/// and decay smoothly back to `base_ms` once ticks are fast again.
+fn next_poll_period(base_ms: u64, current_ms: u64, tick_ms: u64, slow_streak: u8) -> (u64, u8) {
+    let max_ms = STATUS_POLL_MAX_BACKOFF_MS.max(base_ms);
+    let current = current_ms.clamp(base_ms, max_ms);
+    if tick_ms > STATUS_POLL_SLOW_TICK_MS {
+        let next_streak = slow_streak.saturating_add(1);
+        if next_streak >= STATUS_POLL_SLOW_STREAK_TRIGGER {
+            ((current + STATUS_POLL_STEP_UP_MS).min(max_ms), next_streak)
+        } else {
+            (current, next_streak)
+        }
+    } else if tick_ms <= STATUS_POLL_FAST_TICK_MS {
+        (
+            current
+                .saturating_sub(STATUS_POLL_STEP_DOWN_MS)
+                .max(base_ms),
+            0,
+        )
+    } else {
+        (current, 0)
+    }
+}
+
 pub(super) async fn status_poll_loop_observed(
     state: Arc<AppState>,
     health: tokio::sync::watch::Receiver<
@@ -459,10 +501,13 @@ pub(super) async fn status_poll_loop_observed(
     }
     let mut first = true;
     let mut sessions_cache = super::reload::ProfileSessionsCache::default();
+    let base_subscribed_ms = status_poll_base_subscribed_ms();
+    let mut current_subscribed_ms = base_subscribed_ms;
+    let mut slow_streak: u8 = 0;
     loop {
         if !first {
             let period = if state.runtime.has_subscribers() {
-                std::time::Duration::from_millis(500)
+                std::time::Duration::from_millis(current_subscribed_ms)
             } else {
                 std::time::Duration::from_secs(2)
             };
@@ -473,6 +518,7 @@ pub(super) async fn status_poll_loop_observed(
             }
         }
         first = false;
+        let tick_started = std::time::Instant::now();
         #[cfg(test)]
         let _completed = TickCompleted(completed.clone());
         let namespace = state.profile_namespace.read().await;
@@ -585,6 +631,20 @@ pub(super) async fn status_poll_loop_observed(
             )
         })
         .await;
+        let tick_ms = tick_started.elapsed().as_millis() as u64;
+        if state.runtime.has_subscribers() {
+            let (next_ms, next_streak) = next_poll_period(
+                base_subscribed_ms,
+                current_subscribed_ms,
+                tick_ms,
+                slow_streak,
+            );
+            current_subscribed_ms = next_ms;
+            slow_streak = next_streak;
+        } else {
+            current_subscribed_ms = base_subscribed_ms;
+            slow_streak = 0;
+        }
 
         let updated = match updated {
             Ok(updated) => updated,
@@ -691,6 +751,18 @@ pub(super) async fn status_poll_loop_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_poll_period_uses_hysteresis_backoff_and_recovery() {
+        let base = 1_000;
+        assert_eq!(next_poll_period(base, 1_000, 350, 0), (1_000, 1));
+        assert_eq!(next_poll_period(base, 1_000, 350, 1), (1_500, 2));
+        assert_eq!(next_poll_period(base, 2_000, 400, 2), (2_500, 3));
+        assert_eq!(next_poll_period(base, 2_500, 400, 3), (2_500, 4));
+        assert_eq!(next_poll_period(base, 2_000, 150, 3), (2_000, 0));
+        assert_eq!(next_poll_period(base, 2_000, 80, 2), (1_750, 0));
+        assert_eq!(next_poll_period(base, 1_000, 50, 0), (1_000, 0));
+    }
 
     async fn flush_test_rows(
         instances: &mut Vec<Instance>,

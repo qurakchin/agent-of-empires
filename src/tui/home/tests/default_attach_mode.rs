@@ -246,3 +246,49 @@ fn send_message_keeps_buffered_paste_per_session() {
         "the previous target's unsent draft must survive the switch"
     );
 }
+
+#[test]
+#[serial]
+fn tui_live_pipe_and_osc52_are_disabled_while_browsing_in_tmux_mode() {
+    use crate::tui::home::live_send::{
+        parse_chord_list, LiveSendState, LiveSendTarget, DEFAULT_EXIT_CHORD,
+    };
+    let mut env = create_test_env_empty();
+    env.view.vt_live_enabled = true;
+    env.view.agent_clipboard_forward = true;
+    env.view.view_mode = crate::tui::home::ViewMode::Structured;
+    env.view.live_takeover = None;
+
+    // Browsing under AttachMode::Tmux disables BOTH VT pipe and OSC 52 pipe.
+    env.view.profile_default_attach_mode = AttachMode::Tmux;
+    env.view.live_send = None;
+    assert!(!env.view.tui_wants_live_pipe());
+    assert!(!env.view.preview_vt_enabled(Some("pane-a")));
+    assert!(!env.view.preview_clipboard_capture_enabled());
+
+    // AttachMode::LiveSend keeps both enabled while browsing.
+    env.view.profile_default_attach_mode = AttachMode::LiveSend;
+    assert!(env.view.tui_wants_live_pipe());
+    assert!(env.view.preview_vt_enabled(Some("pane-a")));
+    assert!(env.view.preview_clipboard_capture_enabled());
+
+    // Entering live_send temporarily opts back in under AttachMode::Tmux.
+    env.view.profile_default_attach_mode = AttachMode::Tmux;
+    env.view.live_send = Some(LiveSendState {
+        session_id: "s1".into(),
+        title: "session-one".into(),
+        tmux_name: "pane-a".into(),
+        target: LiveSendTarget::Agent,
+        exit_chords: parse_chord_list(DEFAULT_EXIT_CHORD),
+        leader: None,
+    });
+    assert!(env.view.tui_wants_live_pipe());
+    assert!(env.view.preview_vt_enabled(Some("pane-a")));
+    assert!(env.view.preview_clipboard_capture_enabled());
+
+    // Exiting live_send disables both again so Web UI keeps exclusive pipe-pane.
+    env.view.live_send = None;
+    assert!(!env.view.tui_wants_live_pipe());
+    assert!(!env.view.preview_vt_enabled(Some("pane-a")));
+    assert!(!env.view.preview_clipboard_capture_enabled());
+}
