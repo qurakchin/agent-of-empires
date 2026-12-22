@@ -69,6 +69,19 @@ id = "approval_prompt"
 priority = 970
 region = "bottom_non_empty_lines(3)"
 
+# Animated terminal title published over OSC (such as zagy's Braille tide
+# spinner while a turn, subagent, or background task is active, switching to
+# static `⠶⠶` when fully idle). Ranked below sign_in, approval, and dialog
+# rules so interactive prompts still surface as waiting.
+[[rules]]
+id = "osc_title_working"
+state = "running"
+priority = 968
+region = "osc_title"
+visible = true
+regex = ['^[\x{2800}-\x{28FF}\x{25D0}-\x{25D3}]']
+not = [{ regex = ['^\x{2836}{2}'] }]
+
 # During an active turn, agy replaces `? for shortcuts` in the composer footer with `esc to cancel`.
 [[rules]]
 id = "composer_cancel_hint"
@@ -77,6 +90,24 @@ priority = 965
 region = "after(composer_rule)"
 visible = true
 line_regex = ['(?i)^\s*esc to cancel(?:\s{2,}|\s*$)']
+all = [
+  { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
+]
+
+# While the main turn is parked waiting for background tasks or subagents,
+# native agy keeps `· N task(s) · /tasks` in the composer footer and zagy
+# renders `Q[...] · bg:N` below it. Scoped to after(composer_rule) with a
+# live composer guard so quoted transcript lines cannot match.
+[[rules]]
+id = "composer_background_tasks"
+state = "running"
+priority = 965
+region = "after(composer_rule)"
+visible = true
+any = [
+  { line_regex = ['(?i)\x{00B7}\s*[1-9]\d*\s+task\(s\)(?:\s+\x{00B7}\s+/tasks)?(?:\s|$)'] },
+  { line_regex = ['^\s*Q\[\d+\](?:\s+\(\+\d+\))?\s+\x{00B7}\s+bg:[1-9]\d*\b'] },
+]
 all = [
   { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
 ]
@@ -98,3 +129,11 @@ priority = 955
 extends = "activity_line"
 id = "activity_line"
 priority = 950
+
+# Static idle title glyph published by wrappers like zagy (`⠶⠶`).
+[[rules]]
+id = "osc_title_idle"
+state = "idle"
+priority = 250
+region = "osc_title"
+regex = ['^(?:\x{2733}|\x{2836}{2})']

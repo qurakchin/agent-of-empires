@@ -5629,4 +5629,119 @@ esc to cancel                    Gemini 3.1 Pro \u{b7} low";
             assert_eq!(detect_agy(&screen), want, "{screen}");
         }
     }
+
+    #[test]
+    fn antigravity_tracks_osc_title_and_background_task_footer() {
+        let rule = "\u{2500}".repeat(24);
+        let idle_hook = Some(crate::tmux::detect::HookObservation {
+            status: Status::Idle,
+            age: Some(std::time::Duration::from_secs(5)),
+        });
+        let detect_agy =
+            |screen: &str, osc_title: &str, hook: Option<crate::tmux::detect::HookObservation>| {
+                let clean = strip_ansi(screen);
+                let d = super::super::detect::detect(
+                    "antigravity",
+                    &clean,
+                    &Observation::new(osc_title, hook, true),
+                )
+                .expect("antigravity has a manifest");
+                (d.rule, d.status)
+            };
+        let composer = |prose: &str, body: &str, footer: &str| {
+            format!("{prose}\n{rule}\n>\n{rule}\n{body}{footer}")
+        };
+        let parked_footer =
+            "? for shortcuts   auto \u{b7} Orchestrator \u{b7} Gemini Neon \u{b7} high";
+        let parked_screen = composer("", "", parked_footer);
+
+        // 1. Animated zagy OSC title overrides Stop hook idle on a parked composer.
+        assert_eq!(
+            detect_agy(
+                &parked_screen,
+                "\u{2800}\u{28E4}0\u{2726} Reviewing",
+                idle_hook
+            ),
+            ("osc_title_working", Some(Status::Running)),
+        );
+
+        // 2. Static zagy idle OSC title stays idle (hook_idle when present, osc_title_idle otherwise).
+        assert_eq!(
+            detect_agy(
+                &parked_screen,
+                "\u{2836}\u{2836}0\u{2726} Reviewing",
+                idle_hook
+            ),
+            ("hook_idle", Some(Status::Idle)),
+        );
+        assert_eq!(
+            detect_agy(&parked_screen, "\u{2836}\u{2836}0\u{2726} Reviewing", None),
+            ("osc_title_idle", Some(Status::Idle)),
+        );
+
+        // 3. Bare agy (empty osc_title) with native task(s) footer overrides Stop hook idle.
+        let one_task_footer = format!("{parked_footer} \u{b7} 1 task(s) \u{b7} /tasks");
+        assert_eq!(
+            detect_agy(&composer("", "", &one_task_footer), "", idle_hook),
+            ("composer_background_tasks", Some(Status::Running)),
+        );
+        let multi_task_screen = format!(
+            "{rule}\n>\n{rule}\n  \u{25cf} [23:20:33] 10m timer running\n{rule}\n{parked_footer} \u{b7} 2 task(s) \u{b7} /tasks"
+        );
+        assert_eq!(
+            detect_agy(&multi_task_screen, "", idle_hook),
+            ("composer_background_tasks", Some(Status::Running)),
+        );
+
+        // 4. zagy statusline bg:N below composer overrides Stop hook idle even without osc_title.
+        for statusline in [
+            "Q[0] \u{b7} bg:1 \u{b7} auto:on",
+            "Q[5] (+2) \u{b7} bg:3 \u{b7} auto:off",
+        ] {
+            let footer = format!("{parked_footer}\n{statusline}");
+            assert_eq!(
+                detect_agy(&composer("", "", &footer), "", idle_hook),
+                ("composer_background_tasks", Some(Status::Running)),
+                "{statusline}",
+            );
+        }
+
+        // 5. Zero counts stay idle.
+        let zero_footer = format!(
+            "{parked_footer} \u{b7} 0 task(s) \u{b7} /tasks\nQ[0] \u{b7} bg:0 \u{b7} auto:on"
+        );
+        assert_eq!(
+            detect_agy(&composer("", "", &zero_footer), "", idle_hook),
+            ("hook_idle", Some(Status::Idle)),
+        );
+
+        // 6. Quoted prose mentioning task(s) or bg:N above a plain idle footer stays idle.
+        let quoted = "Quoted log: \u{b7} 2 task(s) \u{b7} /tasks\nQ[0] \u{b7} bg:2 \u{b7} auto:on";
+        assert_eq!(
+            detect_agy(&composer(quoted, "", parked_footer), "", idle_hook),
+            ("hook_idle", Some(Status::Idle)),
+        );
+
+        // 7. Waiting prompts (approval, dialog, sign-in) must beat animated osc_title.
+        let spin = "\u{2807}0\u{2726} Work";
+        let subagent_approval = format!(
+            " \u{2503} writer needs approval for Bash\n \u{2503} ctrl+k approve \u{b7} alt+j manage\n{rule}\n>\n{rule}\n? for shortcuts"
+        );
+        let dialog_hint =
+            "Do you trust this folder?\n> Yes\n  No\n  \u{2191}/\u{2193} Navigate \u{b7} enter Confirm";
+        let yn_prompt = "Run command? (y/n)";
+        let sign_in = "Welcome to the Antigravity CLI. You are currently not signed in.";
+        for (screen, expected_rule) in [
+            (subagent_approval.as_str(), "approval_required"),
+            (dialog_hint, "dialog_hint"),
+            (yn_prompt, "approval_prompt"),
+            (sign_in, "sign_in"),
+        ] {
+            assert_eq!(
+                detect_agy(screen, spin, idle_hook),
+                (expected_rule, Some(Status::Waiting)),
+                "{expected_rule}",
+            );
+        }
+    }
 }
