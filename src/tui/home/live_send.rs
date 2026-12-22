@@ -1374,6 +1374,14 @@ pub(in crate::tui) struct LiveCaptureWorker {
 impl Drop for LiveCaptureWorker {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self
+            .daemon_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.stop();
+        }
         // Wake the worker so it sees `stop` and exits now rather than after
         // its current inter-capture sleep.
         self.nudge();

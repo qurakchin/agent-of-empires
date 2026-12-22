@@ -138,8 +138,8 @@ use super::pane::{
 use super::peer::ConnectionPeer;
 use super::AppState;
 use crate::daemon::live::{
-    is_allowed_passive_input, LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0,
-    LivePaneMeta, LiveServerMessage, LiveTransportReason, MAX_PASSIVE_INPUT_BYTES,
+    classify_passive_input, LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta,
+    LiveServerMessage, LiveTransportReason, MAX_PASSIVE_INPUT_BYTES,
 };
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
@@ -432,6 +432,10 @@ struct LiveSettings {
     /// The holder kind the last `size_owner` sent named; `None` until the first one. Held
     /// while a `size_owner` is built and sent, so a holder update can't overtake a claim reply.
     sent_holder: tokio::sync::Mutex<Option<Option<LiveOwnerKind>>>,
+    /// Latest observed alternate-screen flag for this pane, gating passive PageUp/PageDown.
+    pane_alt_screen: AtomicBool,
+    /// Latest observed mouse-tracking flag for this pane, gating passive mouse bytes.
+    pane_mouse_tracking: AtomicBool,
 }
 
 impl LiveSettings {
@@ -449,6 +453,8 @@ impl LiveSettings {
             #[cfg(unix)]
             grid_rearm_until_ms: AtomicU64::new(0),
             sent_holder: tokio::sync::Mutex::new(None),
+            pane_alt_screen: AtomicBool::new(false),
+            pane_mouse_tracking: AtomicBool::new(false),
         }
     }
 
@@ -2089,6 +2095,14 @@ async fn handle_live_ws_inner(
                             break;
                         }
                     }
+                    capture_settings.pane_alt_screen.store(
+                        cursor.as_ref().is_some_and(|c| c.alternate_on),
+                        Ordering::Relaxed,
+                    );
+                    capture_settings.pane_mouse_tracking.store(
+                        cursor.as_ref().is_some_and(|c| c.mouse_tracking),
+                        Ordering::Relaxed,
+                    );
                     let frame = (content, cursor, wrapped);
                     // A resync republishes even when the frame is unchanged.
                     let force_full = capture_settings.force_full.swap(false, Ordering::Relaxed);
@@ -2561,7 +2575,16 @@ async fn handle_live_ws_inner(
                                 else {
                                     continue;
                                 };
-                                if !is_allowed_passive_input(&bytes) {
+                                let Some((has_mouse, has_page_key)) =
+                                    classify_passive_input(&bytes)
+                                else {
+                                    continue;
+                                };
+                                if (has_mouse
+                                    && !settings.pane_mouse_tracking.load(Ordering::Relaxed))
+                                    || (has_page_key
+                                        && !settings.pane_alt_screen.load(Ordering::Relaxed))
+                                {
                                     continue;
                                 }
                                 let name = tmux_name.clone();
@@ -4165,7 +4188,10 @@ mod tests {
                 "40",
                 "-y",
                 "6",
-                &format!("stty raw -echo; exec cat > '{}'", sink.display()),
+                &format!(
+                    "stty raw -echo; printf '\\033[?1000h\\033[?1006h'; exec cat > '{}'",
+                    sink.display()
+                ),
             ])
             .output()
             .expect("create pane");
@@ -4227,13 +4253,13 @@ mod tests {
             .await
             .unwrap();
 
-            // Wait for both sockets to be live.
-            let _ = until(&mut local_ws, timeout, "local frame", |v| {
-                v["type"] == "frame"
+            // Wait for both sockets to be live and observe mouse tracking enabled.
+            let _ = until(&mut local_ws, timeout, "local frame mouse=true", |v| {
+                v["type"] == "frame" && v["mouse"] == true
             })
             .await;
-            let _ = until(&mut remote_ws, timeout, "remote frame", |v| {
-                v["type"] == "frame"
+            let _ = until(&mut remote_ws, timeout, "remote frame mouse=true", |v| {
+                v["type"] == "frame" && v["mouse"] == true
             })
             .await;
 
@@ -4254,19 +4280,26 @@ mod tests {
             ws_send(&mut local_ws, passive_msg(b"\x1b[<64;1;1Mrm -rf\r")).await;
             // 2. Remote peer spoofing ?client=tui sending valid SGR wheel must be dropped.
             ws_send(&mut remote_ws, passive_msg(b"\x1b[<64;2;3M")).await;
-            // 3. Local TUI sending valid SGR wheel must land without taking size_owner.
+            // 3. Local TUI sending valid SGR wheel and wide-column X10 mouse (0x7f, 0x80)
+            //    must land without taking size_owner.
             let valid_wheel = b"\x1b[<64;10;5M";
+            let valid_x10_wide = b"\x1b[M\x60\x7f\x80";
             ws_send(&mut local_ws, passive_msg(valid_wheel)).await;
+            ws_send(&mut local_ws, passive_msg(valid_x10_wide)).await;
 
             let deadline = std::time::Instant::now() + timeout;
             let got = loop {
                 let bytes = std::fs::read(&sink).unwrap_or_default();
-                if bytes.windows(valid_wheel.len()).any(|w| w == valid_wheel) {
+                let saw_sgr = bytes.windows(valid_wheel.len()).any(|w| w == valid_wheel);
+                let saw_x10 = bytes
+                    .windows(valid_x10_wide.len())
+                    .any(|w| w == valid_x10_wide);
+                if saw_sgr && saw_x10 {
                     break bytes;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "valid passive wheel never arrived in sink; got {bytes:?}"
+                    "valid passive mouse bytes never arrived in sink (sgr={saw_sgr}, x10={saw_x10}); got {bytes:?}"
                 );
                 tokio::time::sleep(Duration::from_millis(25)).await;
             };
@@ -4287,6 +4320,117 @@ mod tests {
             let _ = remote_ws.close(None).await;
             unix_srv.abort();
             remote_srv.abort();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn passive_input_drops_mouse_bytes_when_pane_has_no_mouse_tracking() {
+        use axum::extract::ConnectInfo;
+        use base64::Engine as _;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let mut instance = crate::session::Instance::new("nomouse", dir.path().to_str().unwrap());
+        instance.id = format!("nomouse-test-{}", std::process::id());
+        let tmux_name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        struct KillSessionOnDrop(String);
+        impl Drop for KillSessionOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &self.0])
+                    .output();
+            }
+        }
+        let _cleanup = KillSessionOnDrop(tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                &format!("stty raw -echo; exec cat > '{}'", sink.display()),
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(&tmux_name);
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let session = crate::tmux::Session::from_name(&tmux_name);
+        assert!(session.claim_vt_owner("tui-vt-test", crate::tmux::VT_OWNER_TTL));
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let st = Arc::clone(&state);
+            let router = axum::Router::new()
+                .route(
+                    "/sessions/{id}/live-ws",
+                    axum::routing::get(live_terminal_ws),
+                )
+                .layer(axum::middleware::from_fn(
+                    move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(ConnectionPeer::UnixOwner { uid: 501 }));
+                        next.run(req)
+                    },
+                ))
+                .with_state(st);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut ws, timeout, "frame mouse=false", |v| {
+                v["type"] == "frame" && v["mouse"] == false
+            })
+            .await;
+
+            let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+            let passive_msg = |b: &[u8]| {
+                Ws::Text(
+                    serde_json::json!({
+                        "type": "passive_input",
+                        "bytes_b64": b64(b),
+                    })
+                    .to_string()
+                    .into(),
+                )
+            };
+
+            ws_send(&mut ws, passive_msg(b"\x1b[<64;10;5M")).await;
+            ws_send(&mut ws, passive_msg(b"\x1b[M\x60\x7f\x80")).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let got = std::fs::read(&sink).unwrap_or_default();
+            assert!(
+                got.is_empty(),
+                "mouse bytes must be dropped when mouse tracking is off; got {got:?}"
+            );
+
+            let _ = ws.close(None).await;
+            srv.abort();
         });
     }
 

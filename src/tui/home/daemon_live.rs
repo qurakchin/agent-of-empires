@@ -27,6 +27,8 @@ pub(super) const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bound for graceful WebSocket close handshakes.
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bound for inactivity on the incoming WebSocket stream (2.5x server PING_INTERVAL of 30s).
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(75);
 
 fn daemon_live_runtime() -> Option<&'static tokio::runtime::Runtime> {
     static RT: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
@@ -212,6 +214,24 @@ pub(super) fn spawn_daemon_live(
     initial_fast: bool,
     sink: StreamSink,
 ) -> DaemonLiveHandle {
+    spawn_daemon_live_with_read_timeout(
+        endpoint,
+        session_id,
+        initial_lines,
+        initial_fast,
+        sink,
+        WS_READ_TIMEOUT,
+    )
+}
+
+fn spawn_daemon_live_with_read_timeout(
+    endpoint: DaemonEndpoint,
+    session_id: String,
+    initial_lines: usize,
+    initial_fast: bool,
+    sink: StreamSink,
+    read_timeout: Duration,
+) -> DaemonLiveHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let connected = Arc::new(AtomicBool::new(false));
     let failed = Arc::new(AtomicBool::new(false));
@@ -257,6 +277,7 @@ pub(super) fn spawn_daemon_live(
             cmd_rx,
             sink,
             state,
+            read_timeout,
         ));
     } else {
         state.failed.store(true, Ordering::Relaxed);
@@ -409,6 +430,7 @@ pub(super) fn e2e_gate_active() -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_stream(
     endpoint: DaemonEndpoint,
     session_id: String,
@@ -417,6 +439,7 @@ async fn run_stream(
     mut cmd_rx: mpsc::UnboundedReceiver<DaemonLiveCmd>,
     mut sink: StreamSink,
     state: StreamShared,
+    read_timeout: Duration,
 ) {
     let path = format!("/sessions/{session_id}/live-ws");
     let socket = tokio::select! {
@@ -493,6 +516,8 @@ async fn run_stream(
             let mut resync_pending = false;
 
             if init_ok {
+                let read_deadline = tokio::time::sleep(read_timeout);
+                tokio::pin!(read_deadline);
                 loop {
                     if !(sink.is_current)() {
                         close_timed!(ws_tx);
@@ -501,6 +526,11 @@ async fn run_stream(
                     tokio::select! {
                         biased;
                         _ = state.stop_token.cancelled() => {
+                            close_timed!(ws_tx);
+                            break;
+                        }
+                        _ = &mut read_deadline => {
+                            tracing::debug!(target: "tui.daemon_live", session = %session_id, "daemon live-ws read timeout; closing");
                             close_timed!(ws_tx);
                             break;
                         }
@@ -528,6 +558,11 @@ async fn run_stream(
                             }
                         }
                         incoming = ws_rx.next() => {
+                            if matches!(incoming, Some(Ok(_))) {
+                                read_deadline
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + read_timeout);
+                            }
                             match incoming {
                                 Some(Ok(WsMessage::Text(text))) => {
                                     let Ok(parsed) = serde_json::from_str::<LiveServerMessage>(&text) else {
@@ -1286,5 +1321,53 @@ mod tests {
             handle.is_failed(),
             "handle must already be marked failed when on_exit fires"
         );
+    }
+
+    #[tokio::test]
+    async fn idle_read_timeout_marks_failed_and_invokes_on_exit() {
+        use axum::extract::ws::WebSocketUpgrade;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/sessions/s-silent/live-ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move {
+                    // Stay silently connected without sending frames or pings.
+                    let _keep = socket;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                })
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+        let endpoint =
+            DaemonEndpoint::new(format!("http://{addr}"), None, crate::daemon::Source::Env);
+        let handle = spawn_daemon_live_with_read_timeout(
+            endpoint,
+            "s-silent".into(),
+            60,
+            true,
+            StreamSink {
+                on_frame: Box::new(|_, _, _| {}),
+                on_clipboard: Box::new(|_| {}),
+                is_current: Box::new(|| true),
+                on_exit: Some(Box::new(move || {
+                    let _ = exit_tx.send(());
+                })),
+            },
+            Duration::from_millis(150),
+        );
+        tokio::time::timeout(Duration::from_secs(2), exit_rx)
+            .await
+            .expect("idle read timeout must fire on_exit")
+            .expect("exit_tx dropped");
+        assert!(
+            handle.is_failed(),
+            "handle must be marked failed after read timeout"
+        );
+        server.abort();
     }
 }

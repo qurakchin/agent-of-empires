@@ -205,26 +205,31 @@ pub enum LiveClientMessage {
 /// Maximum decoded byte length accepted for `LiveClientMessage::PassiveInput`.
 pub const MAX_PASSIVE_INPUT_BYTES: usize = 4096;
 
-/// Returns `true` when every byte of `bytes` is composed strictly of allowed
-/// passive terminal navigation/mouse sequences:
+/// Returns `Some((has_mouse, has_page_key))` when every byte of `bytes` is
+/// composed strictly of allowed passive terminal navigation/mouse sequences:
 /// - PageUp / PageDown (`ESC [ 5 ~`, `ESC [ 6 ~`)
-/// - Legacy X10 mouse (`ESC [ M` + 3 bytes each `>= 0x20`)
+/// - Legacy X10 mouse (`ESC [ M` + 3 bytes each `>= 0x20`, preserving valid
+///   wide-terminal coordinates such as `0x7f` and `0x80..=0x9f`)
 /// - SGR 1006 mouse (`ESC [ < digits ; digits ; digits M|m`)
-pub fn is_allowed_passive_input(bytes: &[u8]) -> bool {
+pub fn classify_passive_input(bytes: &[u8]) -> Option<(bool, bool)> {
     if bytes.is_empty() || bytes.len() > MAX_PASSIVE_INPUT_BYTES {
-        return false;
+        return None;
     }
+    let mut has_mouse = false;
+    let mut has_page_key = false;
     let mut i = 0;
     while i < bytes.len() {
         let rest = &bytes[i..];
         if rest.starts_with(b"\x1b[5~") || rest.starts_with(b"\x1b[6~") {
+            has_page_key = true;
             i += 4;
             continue;
         }
         if rest.starts_with(b"\x1b[M") {
             if rest.len() < 6 || rest[3..6].iter().any(|&b| b < 0x20) {
-                return false;
+                return None;
             }
+            has_mouse = true;
             i += 6;
             continue;
         }
@@ -249,14 +254,21 @@ pub fn is_allowed_passive_input(bytes: &[u8]) -> bool {
                 }
             }
             if !valid || j >= rest.len() || !matches!(rest[j], b'M' | b'm') {
-                return false;
+                return None;
             }
+            has_mouse = true;
             i += j + 1;
             continue;
         }
-        return false;
+        return None;
     }
-    true
+    Some((has_mouse, has_page_key))
+}
+
+/// Returns `true` when every byte of `bytes` is composed strictly of allowed
+/// passive terminal navigation/mouse sequences.
+pub fn is_allowed_passive_input(bytes: &[u8]) -> bool {
+    classify_passive_input(bytes).is_some()
 }
 
 /// The dashboard's copy of the wire, in declaration order.
