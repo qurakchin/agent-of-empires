@@ -8028,6 +8028,8 @@ impl HomeView {
         let pinned_pane_lost = worker.pinned_pane_lost();
         let owner_lost_kind = worker.owner_lost_kind();
         let old_owner_id = worker.owner_id().to_owned();
+        let old_lock_lost_target = worker.lock_lost_target();
+        let old_ws_owner_id = worker.active_ws_owner_id();
         let old_lease = worker.lease();
         let old_pinned = worker.pinned_identity().cloned();
         if !lock_lost && !pinned_pane_lost && !worker.shell_took_over() {
@@ -8057,52 +8059,65 @@ impl HomeView {
         if self.end_live_send_on_drift(&state) {
             return true;
         }
-        if let Some(new_state) = self
-            .live_send
-            .clone()
-            .filter(|ns| ns.tmux_name != state.tmux_name)
-        {
-            if owner_lost_kind.is_none() {
-                let owner = crate::tmux::Session::from_name(&new_state.tmux_name).size_owner();
-                let still_ours_or_vacant = owner
+        let latest_state = self.live_send.clone().unwrap_or_else(|| state.clone());
+        let renamed_before_or_during_poll = latest_state.tmux_name != state.tmux_name
+            || old_lock_lost_target
+                .as_deref()
+                .is_some_and(|lost_on| lost_on != latest_state.tmux_name);
+        if renamed_before_or_during_poll && owner_lost_kind.is_none() {
+            let renamed_session = crate::tmux::Session::from_name(&latest_state.tmux_name);
+            let active_owner = renamed_session.active_size_owner();
+            let still_ours_or_vacant = active_owner.as_ref().is_none_or(|(holder, _)| {
+                holder == &old_owner_id || old_ws_owner_id.as_deref() == Some(holder.as_str())
+            });
+            if still_ours_or_vacant && old_lease.is_valid() {
+                let capture_wake = self
+                    .preview_capture_worker
                     .as_ref()
-                    .is_none_or(|(holder, _)| holder == &old_owner_id);
-                if still_ours_or_vacant && old_lease.is_valid() {
-                    let capture_wake = self
-                        .preview_capture_worker
+                    .map(live_send::LiveCaptureWorker::waker);
+                let daemon_live = self
+                    .preview_capture_worker
+                    .as_ref()
+                    .filter(|_| {
+                        self.preview_capture_target.as_deref()
+                            == Some(latest_state.tmux_name.as_str())
+                    })
+                    .and_then(live_send::LiveCaptureWorker::daemon_live_handle);
+                let daemon_live_slot = self
+                    .preview_capture_worker
+                    .as_ref()
+                    .map(live_send::LiveCaptureWorker::daemon_live_slot);
+                let mut handoff_owners = vec![old_owner_id.clone()];
+                if let Some(ws_id) = old_ws_owner_id.clone() {
+                    handoff_owners.push(ws_id);
+                }
+                if daemon_live.is_some()
+                    && active_owner
                         .as_ref()
-                        .map(live_send::LiveCaptureWorker::waker);
-                    let daemon_live = self
-                        .preview_capture_worker
-                        .as_ref()
-                        .filter(|_| {
-                            self.preview_capture_target.as_deref()
-                                == Some(new_state.tmux_name.as_str())
-                        })
-                        .and_then(live_send::LiveCaptureWorker::daemon_live_handle);
-                    let daemon_live_slot = self
-                        .preview_capture_worker
-                        .as_ref()
-                        .map(live_send::LiveCaptureWorker::daemon_live_slot);
-                    let watch_shell = new_state.target == live_send::LiveSendTarget::Agent;
-                    self.live_send_worker = Some(live_send::LiveSendWorker::spawn_with_daemon(
-                        new_state.tmux_name,
+                        .is_some_and(|(holder, _)| holder == &old_owner_id)
+                {
+                    renamed_session.release_size_owner(&old_owner_id);
+                }
+                let watch_shell = latest_state.target == live_send::LiveSendTarget::Agent;
+                self.live_send_worker =
+                    Some(live_send::LiveSendWorker::spawn_recovered_with_daemon(
+                        latest_state.tmux_name,
                         capture_wake,
                         old_lease,
                         old_pinned.as_deref().cloned(),
                         watch_shell,
                         daemon_live,
                         daemon_live_slot,
+                        handoff_owners,
                     ));
-                    self.live_send_last_resize = None;
-                    self.live_send_resize_retry_at = None;
-                    return true;
-                }
+                self.live_send_last_resize = None;
+                self.live_send_resize_retry_at = None;
+                return true;
             }
         }
-        let state = self.live_send.clone().unwrap_or(state);
+        let state = latest_state;
         let taker = owner_lost_kind.unwrap_or_else(|| {
-            let owner = crate::tmux::Session::from_name(&state.tmux_name).size_owner();
+            let owner = crate::tmux::Session::from_name(&state.tmux_name).active_size_owner();
             live_send::LiveTakeover::from_owner_id(owner.as_ref().map(|(id, _)| id.as_str()))
         });
         self.teardown_live_send();
