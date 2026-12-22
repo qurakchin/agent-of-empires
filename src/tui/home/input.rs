@@ -41,8 +41,8 @@ const DOUBLE_CLICK_THRESHOLD: std::time::Duration = std::time::Duration::from_mi
 
 enum LiveSendDrift {
     /// Session title / tmux name changed (auto-title sync or manual rename).
-    /// Exit live mode silently without popping a modal dialog.
-    Renamed,
+    /// Retarget live mode in place so typing is never interrupted.
+    Renamed { title: String, tmux_name: String },
     /// Session deleted or tmux pane vanished; show a modal InfoDialog.
     Dialog(&'static str),
 }
@@ -7837,7 +7837,7 @@ impl HomeView {
     }
 
     /// Drift established by row metadata alone; a presentation reload must not probe
-    /// pane liveness or retarget an otherwise unchanged live-send session.
+    /// pane liveness, though a same-session rename retargets live mode in place.
     fn live_send_projection_drift_reason(
         instance: Option<&crate::session::Instance>,
         state: &live_send::LiveSendState,
@@ -7864,7 +7864,10 @@ impl HomeView {
             }
         };
         if current_name != state.tmux_name {
-            return Some(LiveSendDrift::Renamed);
+            return Some(LiveSendDrift::Renamed {
+                title: inst.title.clone(),
+                tmux_name: current_name,
+            });
         }
         None
     }
@@ -7877,16 +7880,15 @@ impl HomeView {
     /// tmux, an auxiliary or tool pane through the snapshot's presence, so a target that
     /// died without ever having opened a session is caught too.
     ///
-    /// Renames exit silently so automatic title sync never interrupts the user with a
-    /// modal dialog; deletions and vanished panes still show a user-facing message.
-    fn live_send_drift_reason(&self, state: &live_send::LiveSendState) -> Option<LiveSendDrift> {
-        let instance = self.get_instance(&state.session_id);
-        if let Some(drift) = Self::live_send_projection_drift_reason(instance, state) {
-            return Some(drift);
-        }
-        let inst = instance?;
+    /// Renames retarget live mode in place so automatic title sync never interrupts
+    /// the user; deletions and vanished panes still exit with a user-facing dialog.
+    fn live_send_pane_gone(
+        &self,
+        state: &live_send::LiveSendState,
+        inst: &crate::session::Instance,
+    ) -> bool {
         use crate::session::{AuxiliaryTarget, PanePresence};
-        let gone = match &state.target {
+        match &state.target {
             live_send::LiveSendTarget::Agent => {
                 // The daemon may have created the pane after this process's last scan, so a
                 // cached miss is not evidence of death (the asymmetry documented on
@@ -7907,16 +7909,41 @@ impl HomeView {
                 inst.tool_presence(name),
                 PanePresence::Absent | PanePresence::Dead
             ),
-        };
-        if gone {
-            return Some(LiveSendDrift::Dialog(
-                "tmux pane went away while live mode was active.",
-            ));
         }
-        None
     }
 
-    /// Reconcile deletion/rename after a metadata rebuild. Runtime callers retain the
+    fn retarget_live_send_on_rename(&mut self, title: String, tmux_name: String) {
+        let mut session_id = None;
+        if let Some(live) = self.live_send.as_mut() {
+            live.title = title;
+            live.tmux_name = tmux_name.clone();
+            session_id = Some(live.session_id.clone());
+        }
+        if let Some(worker) = self.live_send_worker.as_ref() {
+            worker.retarget(tmux_name.clone());
+        }
+        if self.preview_capture_target.as_deref() != Some(tmux_name.as_str()) {
+            let pinned = self
+                .live_send_worker
+                .as_ref()
+                .and_then(live_send::LiveSendWorker::pinned_identity);
+            let daemon_session_id = if matches!(self.view_mode, ViewMode::Structured) {
+                session_id.as_deref()
+            } else {
+                None
+            };
+            if let Some(worker) = self.preview_capture_worker.as_mut() {
+                worker.set_target_with_session(&tmux_name, daemon_session_id, pinned);
+                self.preview_capture_target = Some(tmux_name);
+                self.preview_worker_pulse = None;
+                self.hover_forward_cell = None;
+                self.mouse_forward_btn = None;
+            }
+        }
+    }
+
+    /// Reconcile deletion/rename after a metadata rebuild. Same-session renames
+    /// retarget in place without exiting live mode; runtime callers retain the
     /// full pane-presence check in end_live_send_on_drift.
     pub(super) fn end_live_send_on_projection_drift(
         &mut self,
@@ -7927,22 +7954,64 @@ impl HomeView {
         else {
             return false;
         };
-        self.exit_live_send_and_restore_sizing(state);
-        if let LiveSendDrift::Dialog(reason) = drift {
-            self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+        match drift {
+            LiveSendDrift::Renamed { title, tmux_name } => {
+                self.retarget_live_send_on_rename(title, tmux_name);
+                false
+            }
+            LiveSendDrift::Dialog(reason) => {
+                self.exit_live_send_and_restore_sizing(state);
+                self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+                true
+            }
         }
-        true
     }
 
     pub(super) fn end_live_send_on_drift(&mut self, state: &live_send::LiveSendState) -> bool {
-        let Some(drift) = self.live_send_drift_reason(state) else {
-            return false;
-        };
-        self.exit_live_send_and_restore_sizing(state);
-        if let LiveSendDrift::Dialog(reason) = drift {
+        let instance = self.get_instance(&state.session_id);
+        let projection_drift = Self::live_send_projection_drift_reason(instance, state);
+        let Some(inst) = instance else {
+            let reason = match projection_drift {
+                Some(LiveSendDrift::Dialog(reason)) => reason,
+                _ => "Session was deleted while live mode was active.",
+            };
+            self.exit_live_send_and_restore_sizing(state);
             self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+            return true;
+        };
+        match projection_drift {
+            Some(LiveSendDrift::Renamed { title, tmux_name }) => {
+                let mut candidate = state.clone();
+                candidate.title = title.clone();
+                candidate.tmux_name = tmux_name.clone();
+                if self.live_send_pane_gone(&candidate, inst) {
+                    self.exit_live_send_and_restore_sizing(state);
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Live mode ended",
+                        "tmux pane went away while live mode was active.",
+                    ));
+                    return true;
+                }
+                self.retarget_live_send_on_rename(title, tmux_name);
+                false
+            }
+            Some(LiveSendDrift::Dialog(reason)) => {
+                self.exit_live_send_and_restore_sizing(state);
+                self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+                true
+            }
+            None => {
+                if self.live_send_pane_gone(state, inst) {
+                    self.exit_live_send_and_restore_sizing(state);
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Live mode ended",
+                        "tmux pane went away while live mode was active.",
+                    ));
+                    return true;
+                }
+                false
+            }
         }
-        true
     }
 
     /// Poll the worker's ownership and pinned-agent checks. Called each tick so
@@ -7958,6 +8027,9 @@ impl HomeView {
         let lock_lost = worker.lock_lost();
         let pinned_pane_lost = worker.pinned_pane_lost();
         let owner_lost_kind = worker.owner_lost_kind();
+        let old_owner_id = worker.owner_id().to_owned();
+        let old_lease = worker.lease();
+        let old_pinned = worker.pinned_identity().cloned();
         if !lock_lost && !pinned_pane_lost && !worker.shell_took_over() {
             return false;
         }
@@ -7980,11 +8052,55 @@ impl HomeView {
             ));
             return true;
         }
-        // A dead or renamed session also fails the worker's ownership refresh, so prefer
-        // the accurate drift message over blaming a takeover that never happened.
+        // A dead session also fails the worker's ownership refresh, so prefer the
+        // accurate drift message over blaming a takeover that never happened.
         if self.end_live_send_on_drift(&state) {
             return true;
         }
+        if let Some(new_state) = self
+            .live_send
+            .clone()
+            .filter(|ns| ns.tmux_name != state.tmux_name)
+        {
+            if owner_lost_kind.is_none() {
+                let owner = crate::tmux::Session::from_name(&new_state.tmux_name).size_owner();
+                let still_ours_or_vacant = owner
+                    .as_ref()
+                    .is_none_or(|(holder, _)| holder == &old_owner_id);
+                if still_ours_or_vacant && old_lease.is_valid() {
+                    let capture_wake = self
+                        .preview_capture_worker
+                        .as_ref()
+                        .map(live_send::LiveCaptureWorker::waker);
+                    let daemon_live = self
+                        .preview_capture_worker
+                        .as_ref()
+                        .filter(|_| {
+                            self.preview_capture_target.as_deref()
+                                == Some(new_state.tmux_name.as_str())
+                        })
+                        .and_then(live_send::LiveCaptureWorker::daemon_live_handle);
+                    let daemon_live_slot = self
+                        .preview_capture_worker
+                        .as_ref()
+                        .map(live_send::LiveCaptureWorker::daemon_live_slot);
+                    let watch_shell = new_state.target == live_send::LiveSendTarget::Agent;
+                    self.live_send_worker = Some(live_send::LiveSendWorker::spawn_with_daemon(
+                        new_state.tmux_name,
+                        capture_wake,
+                        old_lease,
+                        old_pinned.as_deref().cloned(),
+                        watch_shell,
+                        daemon_live,
+                        daemon_live_slot,
+                    ));
+                    self.live_send_last_resize = None;
+                    self.live_send_resize_retry_at = None;
+                    return true;
+                }
+            }
+        }
+        let state = self.live_send.clone().unwrap_or(state);
         let taker = owner_lost_kind.unwrap_or_else(|| {
             let owner = crate::tmux::Session::from_name(&state.tmux_name).size_owner();
             live_send::LiveTakeover::from_owner_id(owner.as_ref().map(|(id, _)| id.as_str()))

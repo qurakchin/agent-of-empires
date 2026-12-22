@@ -4437,6 +4437,203 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
+    fn passive_input_gates_page_keys_on_alt_screen_and_mixed_payloads_on_both_flags() {
+        use axum::extract::ConnectInfo;
+        use base64::Engine as _;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let mut instance = crate::session::Instance::new("pagegate", dir.path().to_str().unwrap());
+        instance.id = format!("pagegate-test-{}", std::process::id());
+        let tmux_name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        struct KillSessionOnDrop(String);
+        impl Drop for KillSessionOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &self.0])
+                    .output();
+            }
+        }
+        let _cleanup = KillSessionOnDrop(tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                &format!("stty raw -echo; exec cat > '{}'", sink.display()),
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(&tmux_name);
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let session = crate::tmux::Session::from_name(&tmux_name);
+        assert!(session.claim_vt_owner("tui-vt-test", crate::tmux::VT_OWNER_TTL));
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let st = Arc::clone(&state);
+            let router = axum::Router::new()
+                .route(
+                    "/sessions/{id}/live-ws",
+                    axum::routing::get(live_terminal_ws),
+                )
+                .layer(axum::middleware::from_fn(
+                    move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(ConnectionPeer::UnixOwner { uid: 501 }));
+                        next.run(req)
+                    },
+                ))
+                .with_state(st);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut ws, timeout, "frame altScreen=false mouse=false", |v| {
+                v["type"] == "frame" && v["altScreen"] == false && v["mouse"] == false
+            })
+            .await;
+
+            let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+            let passive_msg = |b: &[u8]| {
+                Ws::Text(
+                    serde_json::json!({
+                        "type": "passive_input",
+                        "bytes_b64": b64(b),
+                    })
+                    .to_string()
+                    .into(),
+                )
+            };
+
+            let pgup = b"\x1b[5~";
+            let pgdn = b"\x1b[6~";
+            let mixed = b"\x1b[<64;10;5M\x1b[5~";
+
+            // 1. alt_screen=false, mouse=false: PageUp/PageDown and mixed payload must be dropped.
+            ws_send(&mut ws, passive_msg(pgup)).await;
+            ws_send(&mut ws, passive_msg(pgdn)).await;
+            ws_send(&mut ws, passive_msg(mixed)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let got = std::fs::read(&sink).unwrap_or_default();
+            assert!(
+                got.is_empty(),
+                "PageUp/PageDown and mixed payloads must be dropped when alt_screen=false; got {got:?}"
+            );
+
+            // 2. alt_screen=true, mouse=false: mixed mouse+page payload must still be dropped,
+            //    while bare PageUp/PageDown must be forwarded.
+            let tty_out = crate::tmux::tmux_command()
+                .args(["display-message", "-p", "-t", &target, "#{pane_tty}"])
+                .output()
+                .expect("query pane tty");
+            let tty_path = String::from_utf8_lossy(&tty_out.stdout).trim().to_string();
+            std::fs::write(&tty_path, b"\x1b[?1049h").expect("enable alt screen on pane tty");
+
+            let _ = until(&mut ws, timeout, "frame altScreen=true mouse=false", |v| {
+                v["type"] == "frame" && v["altScreen"] == true && v["mouse"] == false
+            })
+            .await;
+
+            let baseline = std::fs::read(&sink).unwrap_or_default().len();
+            ws_send(&mut ws, passive_msg(mixed)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let after_mixed = std::fs::read(&sink).unwrap_or_default();
+            assert_eq!(
+                after_mixed.len(),
+                baseline,
+                "mixed mouse+page payload must be dropped when mouse=false even if alt_screen=true; got {:?}",
+                &after_mixed[baseline..]
+            );
+
+            ws_send(&mut ws, passive_msg(pgup)).await;
+            ws_send(&mut ws, passive_msg(pgdn)).await;
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let bytes = std::fs::read(&sink).unwrap_or_default();
+                let tail = &bytes[baseline.min(bytes.len())..];
+                let saw_pgup = tail.windows(pgup.len()).any(|w| w == pgup);
+                let saw_pgdn = tail.windows(pgdn.len()).any(|w| w == pgdn);
+                if saw_pgup && saw_pgdn {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "PageUp/PageDown never arrived when alt_screen=true (pgup={saw_pgup}, pgdn={saw_pgdn}); got {tail:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            // 3. alt_screen=false, mouse=true: mixed mouse+page payload must be dropped,
+            //    while pure mouse bytes must be forwarded.
+            let mouse_wheel = b"\x1b[<64;10;5M";
+            std::fs::write(&tty_path, b"\x1b[?1049l\x1b[?1000h\x1b[?1006h")
+                .expect("disable alt screen and enable SGR mouse tracking on pane tty");
+
+            let _ = until(&mut ws, timeout, "frame altScreen=false mouse=true", |v| {
+                v["type"] == "frame" && v["altScreen"] == false && v["mouse"] == true
+            })
+            .await;
+
+            let baseline = std::fs::read(&sink).unwrap_or_default().len();
+            ws_send(&mut ws, passive_msg(mixed)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let after_mixed = std::fs::read(&sink).unwrap_or_default();
+            assert_eq!(
+                after_mixed.len(),
+                baseline,
+                "mixed mouse+page payload must be dropped when alt_screen=false even if mouse=true; got {:?}",
+                &after_mixed[baseline..]
+            );
+
+            ws_send(&mut ws, passive_msg(mouse_wheel)).await;
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let bytes = std::fs::read(&sink).unwrap_or_default();
+                let tail = &bytes[baseline.min(bytes.len())..];
+                if tail.windows(mouse_wheel.len()).any(|w| w == mouse_wheel) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "pure mouse bytes never arrived when alt_screen=false mouse=true; got {tail:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            let _ = ws.close(None).await;
+            srv.abort();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
     fn passive_viewer_disconnect_does_not_broadcast_owner_change_while_owner_disconnect_does() {
         use axum::extract::ConnectInfo;
         use tokio_tungstenite::tungstenite::Message as Ws;

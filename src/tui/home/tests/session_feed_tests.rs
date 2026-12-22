@@ -1373,14 +1373,18 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
         Some("feature")
     );
     assert!(env.view.session_feed.native_interaction_available());
-    assert!(
-        env.view.live_send.is_none(),
-        "canonical rename revokes the stale live target"
-    );
-    assert!(!env.view.is_live_send_capturing());
+    let expected_tmux_name = crate::tmux::Session::resolve_name(&id, "renamed");
+    let live = env
+        .view
+        .live_send
+        .as_ref()
+        .expect("canonical rename retargets live mode in place");
+    assert_eq!(live.title, "renamed");
+    assert_eq!(live.tmux_name, expected_tmux_name);
+    assert!(env.view.is_live_send_capturing());
     assert!(
         env.view.info_dialog.is_none(),
-        "rename exits live mode silently without an InfoDialog"
+        "rename must not pop an InfoDialog"
     );
     assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
     assert_eq!(env.view.pending_paste.as_deref(), Some("rename draft"));
