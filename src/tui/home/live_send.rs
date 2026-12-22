@@ -1775,10 +1775,10 @@ impl LiveCaptureWorker {
                     composite_layout = None;
                     if let Some(old) = active_daemon_stream.take() {
                         old.stop();
+                        *daemon_live_thread
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     }
-                    *daemon_live_thread
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     daemon_retry_after = None;
                 }
                 // Route A: prefer the daemon's shared live-ws stream so TUI never
@@ -1789,15 +1789,19 @@ impl LiveCaptureWorker {
                     && !name.is_empty()
                     && !super::daemon_live::e2e_gate_active()
                     && vt_enabled_cell.load(Ordering::Relaxed)
-                    && vt_authorized
                     && target.session_id.is_some();
+                let daemon_endpoint_now = daemon_endpoint_thread
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let daemon_managed = want_daemon_stream && daemon_endpoint_now.is_some();
                 if !want_daemon_stream {
                     if let Some(old) = active_daemon_stream.take() {
                         old.stop();
+                        *daemon_live_thread
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     }
-                    *daemon_live_thread
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 } else if let Some(ref handle) = active_daemon_stream {
                     if handle.is_failed() {
                         active_daemon_stream = None;
@@ -1815,12 +1819,8 @@ impl LiveCaptureWorker {
                     && active_daemon_stream.is_none()
                     && daemon_retry_after.is_none_or(|t| std::time::Instant::now() >= t)
                 {
-                    let endpoint = daemon_endpoint_thread
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
                     if let (Some(endpoint), Some(session_id)) =
-                        (endpoint, target.session_id.clone())
+                        (daemon_endpoint_now.clone(), target.session_id.clone())
                     {
                         // Tear down any local pipe before handing ownership to the daemon.
                         #[cfg(unix)]
@@ -1959,6 +1959,7 @@ impl LiveCaptureWorker {
                 #[cfg(unix)]
                 if !vt_enabled
                     || !vt_authorized
+                    || daemon_managed
                     || (vt_source.is_some()
                         && !vt_source_lease
                             .as_ref()
@@ -2006,8 +2007,9 @@ impl LiveCaptureWorker {
                     // An OSC 52 clipboard write the displayed pane emitted since the last
                     // cycle, published below under the same retarget guard as the cursor.
                     #[cfg(unix)]
-                    let observe_osc52 = ((!vt_enabled && forward_empty_policy)
-                        || (vt_enabled && !vt_authorized))
+                    let observe_osc52 = !daemon_managed
+                        && ((!vt_enabled && forward_empty_policy)
+                            || (vt_enabled && !vt_authorized))
                         && clipboard_capture_enabled;
                     #[cfg(unix)]
                     if !observe_osc52 {
@@ -2077,6 +2079,7 @@ impl LiveCaptureWorker {
                         capture
                     } else if vt_enabled {
                         if vt_authorized
+                            && !daemon_managed
                             && channel_arm_due(
                                 arm_after,
                                 vt_source.is_some() || pending_vt_arm.is_some(),

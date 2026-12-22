@@ -107,9 +107,16 @@ async fn purge_session_artifacts_inner(
             }
         }
         let cleanup_state = state.clone();
-        if let Err(error) =
-            tokio::task::spawn_blocking(move || cleanup_abandoned_native(cleanup_state, instance))
-                .await?
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            cleanup_state
+                .vt_hub
+                .evict(&crate::tmux::Session::resolve_name(
+                    &instance.id,
+                    &instance.title,
+                ));
+            cleanup_abandoned_native(cleanup_state, instance)
+        })
+        .await?
         {
             cleanup_errors.push(format!(
                 "Abandoned runtime cleanup remains unproven: {error}"
@@ -242,7 +249,13 @@ async fn purge_session_artifacts_inner(
             }
         }
     } else {
-        let mut result = tokio::task::spawn_blocking(move || transaction.complete()).await?;
+        let evict_hub = Arc::clone(&state.vt_hub);
+        let evict_tmux = crate::tmux::Session::resolve_name(id, &transaction.instance().title);
+        let mut result = tokio::task::spawn_blocking(move || {
+            evict_hub.evict(&evict_tmux);
+            transaction.complete()
+        })
+        .await?;
         // A pane Session records no worker events, but its plugin may have provided turns;
         // they belong to the Session that was removed, so ask the store rather than the
         // disposition, which reports `Failed` for a directory sync that failed after the
@@ -882,11 +895,6 @@ pub async fn delete_session(
             "invalid_cleanup_mode",
             "Resolved cleanup policy cannot be combined with explicit cleanup flags",
         );
-    }
-    if let Some(row) = crate::server::api::find_instance(&state, &id).await {
-        state
-            .vt_hub
-            .evict(&crate::tmux::Session::resolve_name(&row.id, &row.title));
     }
     let join = tokio::spawn(async move {
         let namespace = state
@@ -1636,16 +1644,6 @@ pub async fn delete_workspace(
         }
     }
     let plan = order_workspace_deletion(&session_ids, &body);
-    {
-        let rows = state.instances.read().await;
-        for sid in &session_ids {
-            if let Some(row) = rows.iter().find(|r| &r.id == sid) {
-                state
-                    .vt_hub
-                    .evict(&crate::tmux::Session::resolve_name(&row.id, &row.title));
-            }
-        }
-    }
     let join = tokio::spawn(async move {
         let owner = owner_id.clone();
         let (deleted, kept, failed, messages, dirty) =

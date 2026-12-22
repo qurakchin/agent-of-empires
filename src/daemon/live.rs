@@ -196,9 +196,67 @@ pub enum LiveClientMessage {
     Release,
     /// Send passive mouse wheel/hover/click bytes (base64) through the daemon's
     /// pipe-pane without claiming or stealing `size_owner`. Honored only for
-    /// non-read-only `client=tui` connections.
+    /// trusted local non-read-only `client=tui` connections and restricted by
+    /// [`is_allowed_passive_input`].
     #[serde(rename = "passive_input")]
     PassiveInput { bytes_b64: String },
+}
+
+/// Maximum decoded byte length accepted for `LiveClientMessage::PassiveInput`.
+pub const MAX_PASSIVE_INPUT_BYTES: usize = 4096;
+
+/// Returns `true` when every byte of `bytes` is composed strictly of allowed
+/// passive terminal navigation/mouse sequences:
+/// - PageUp / PageDown (`ESC [ 5 ~`, `ESC [ 6 ~`)
+/// - Legacy X10 mouse (`ESC [ M` + 3 bytes each `>= 0x20`)
+/// - SGR 1006 mouse (`ESC [ < digits ; digits ; digits M|m`)
+pub fn is_allowed_passive_input(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_PASSIVE_INPUT_BYTES {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"\x1b[5~") || rest.starts_with(b"\x1b[6~") {
+            i += 4;
+            continue;
+        }
+        if rest.starts_with(b"\x1b[M") {
+            if rest.len() < 6 || rest[3..6].iter().any(|&b| b < 0x20) {
+                return false;
+            }
+            i += 6;
+            continue;
+        }
+        if rest.starts_with(b"\x1b[<") {
+            let mut j = 3;
+            let mut valid = true;
+            for field in 0..3 {
+                let start = j;
+                while j < rest.len() && rest[j].is_ascii_digit() && j - start < 5 {
+                    j += 1;
+                }
+                if j == start {
+                    valid = false;
+                    break;
+                }
+                if field < 2 {
+                    if j >= rest.len() || rest[j] != b';' {
+                        valid = false;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            if !valid || j >= rest.len() || !matches!(rest[j], b'M' | b'm') {
+                return false;
+            }
+            i += j + 1;
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// The dashboard's copy of the wire, in declaration order.

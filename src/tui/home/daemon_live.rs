@@ -14,6 +14,7 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_util::sync::CancellationToken;
 
 use crate::daemon::live::{LiveClientMessage, LiveOwnerKind, LivePaneMeta, LiveServerMessage};
 use crate::daemon::websocket::{connect, NativeSocket};
@@ -22,6 +23,23 @@ use crate::tmux::PaneCursor;
 
 /// Timeout before retrying daemon WS after a transient disconnect or failure.
 pub(super) const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
+/// Bound for individual WebSocket frame writes so a stalled daemon cannot wedge the worker.
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound for graceful WebSocket close handshakes.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn daemon_live_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RT: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("aoe-daemon-live")
+            .enable_all()
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
 
 /// Commands sent from TUI threads to the daemon live WebSocket task.
 #[derive(Debug)]
@@ -59,6 +77,7 @@ pub(super) struct DaemonLiveHandle {
     #[allow(dead_code)]
     last_cursor: Arc<Mutex<Option<PaneCursor>>>,
     releasing: Arc<AtomicBool>,
+    stop_token: CancellationToken,
 }
 
 impl DaemonLiveHandle {
@@ -177,11 +196,12 @@ impl DaemonLiveHandle {
         self.connected.store(false, Ordering::Relaxed);
         self.is_owner.store(false, Ordering::Relaxed);
         self.releasing.store(false, Ordering::Relaxed);
+        self.stop_token.cancel();
         let _ = self.cmd_tx.send(DaemonLiveCmd::Stop);
     }
 }
 
-/// Spawn a daemon live WS client on a dedicated lightweight thread/runtime.
+/// Spawn a daemon live WS client on the shared background Tokio runtime.
 pub(super) fn spawn_daemon_live(
     endpoint: DaemonEndpoint,
     session_id: String,
@@ -198,6 +218,7 @@ pub(super) fn spawn_daemon_live(
     let last_seq = Arc::new(AtomicU64::new(0));
     let last_cursor = Arc::new(Mutex::new(None));
     let releasing = Arc::new(AtomicBool::new(false));
+    let stop_token = CancellationToken::new();
 
     let handle = DaemonLiveHandle {
         cmd_tx,
@@ -209,6 +230,7 @@ pub(super) fn spawn_daemon_live(
         last_seq: last_seq.clone(),
         last_cursor: last_cursor.clone(),
         releasing: releasing.clone(),
+        stop_token: stop_token.clone(),
     };
 
     let state = StreamShared {
@@ -220,35 +242,22 @@ pub(super) fn spawn_daemon_live(
         last_seq,
         last_cursor,
         releasing,
+        stop_token,
     };
 
-    let failed_on_spawn = state.failed.clone();
-    let owner_on_spawn = state.is_owner.clone();
-    if std::thread::Builder::new()
-        .name("aoe-daemon-live".to_string())
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                state.failed.store(true, Ordering::Relaxed);
-                state.is_owner.store(false, Ordering::Relaxed);
-                return;
-            };
-            rt.block_on(run_stream(
-                endpoint,
-                session_id,
-                initial_lines,
-                initial_fast,
-                cmd_rx,
-                sink,
-                state,
-            ));
-        })
-        .is_err()
-    {
-        failed_on_spawn.store(true, Ordering::Relaxed);
-        owner_on_spawn.store(false, Ordering::Relaxed);
+    if let Some(rt) = daemon_live_runtime() {
+        rt.spawn(run_stream(
+            endpoint,
+            session_id,
+            initial_lines,
+            initial_fast,
+            cmd_rx,
+            sink,
+            state,
+        ));
+    } else {
+        state.failed.store(true, Ordering::Relaxed);
+        state.is_owner.store(false, Ordering::Relaxed);
     }
 
     handle
@@ -266,6 +275,7 @@ struct StreamShared {
     #[allow(dead_code)]
     last_cursor: Arc<Mutex<Option<PaneCursor>>>,
     releasing: Arc<AtomicBool>,
+    stop_token: CancellationToken,
 }
 
 /// Split frame content into rows; both transports terminate every row with `\n`.
@@ -405,15 +415,7 @@ async fn run_stream(
     let path = format!("/sessions/{session_id}/live-ws");
     let socket = tokio::select! {
         biased;
-        stopped = async {
-            while let Some(cmd) = cmd_rx.recv().await {
-                if matches!(cmd, DaemonLiveCmd::Stop) {
-                    return true;
-                }
-            }
-            true
-        } => {
-            let _ = stopped;
+        _ = state.stop_token.cancelled() => {
             state.failed.store(true, Ordering::Relaxed);
             return;
         }
@@ -428,6 +430,21 @@ async fn run_stream(
     };
     state.connected.store(true, Ordering::Relaxed);
 
+    macro_rules! send_timed {
+        ($tx:expr, $msg:expr) => {
+            matches!(
+                tokio::time::timeout(WS_SEND_TIMEOUT, $tx.send($msg)).await,
+                Ok(Ok(()))
+            )
+        };
+    }
+
+    macro_rules! close_timed {
+        ($tx:expr) => {
+            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, $tx.close()).await;
+        };
+    }
+
     macro_rules! drive_socket {
         ($ws:expr) => {{
             let (mut ws_tx, mut ws_rx) = $ws.split();
@@ -438,125 +455,134 @@ async fn run_stream(
                         .into(),
                 )
             };
-            let _ = ws_tx
-                .send(send_json(&LiveClientMessage::Caps {
+            let mut window_lines = initial_lines.max(50);
+            let init_ok = send_timed!(
+                ws_tx,
+                send_json(&LiveClientMessage::Caps {
                     deflate: false,
                     patch: true,
-                }))
-                .await;
-            let mut window_lines = initial_lines.max(50);
-            let _ = ws_tx
-                .send(send_json(&LiveClientMessage::Window {
+                })
+            ) && send_timed!(
+                ws_tx,
+                send_json(&LiveClientMessage::Window {
                     lines: window_lines,
-                }))
-                .await;
-            let _ = ws_tx
-                .send(send_json(&LiveClientMessage::Cadence {
-                    fast: initial_fast,
-                }))
-                .await;
+                })
+            ) && send_timed!(
+                ws_tx,
+                send_json(&LiveClientMessage::Cadence { fast: initial_fast })
+            );
 
             let mut prev_lines: Vec<String> = Vec::new();
             let mut last_seq: Option<u64> = None;
             let mut resync_pending = false;
 
-            loop {
-                if !(sink.is_current)() {
-                    let _ = ws_tx.close().await;
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    cmd = cmd_rx.recv() => {
-                        let Some(cmd) = cmd else {
-                            let _ = ws_tx.close().await;
-                            break;
-                        };
-                        if matches!(cmd, DaemonLiveCmd::Stop) {
-                            let _ = ws_tx.close().await;
+            if init_ok {
+                loop {
+                    if !(sink.is_current)() {
+                        close_timed!(ws_tx);
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = state.stop_token.cancelled() => {
+                            close_timed!(ws_tx);
                             break;
                         }
-                        if let DaemonLiveCmd::SetWindow(lines) = cmd {
-                            window_lines = lines.max(50);
-                        }
-                        let mut failed_send = false;
-                        for msg in encode_cmd(cmd) {
-                            if ws_tx.send(msg).await.is_err() {
-                                failed_send = true;
+                        cmd = cmd_rx.recv() => {
+                            let Some(cmd) = cmd else {
+                                close_timed!(ws_tx);
+                                break;
+                            };
+                            if matches!(cmd, DaemonLiveCmd::Stop) {
+                                close_timed!(ws_tx);
                                 break;
                             }
-                        }
-                        if failed_send {
-                            break;
-                        }
-                    }
-                    incoming = ws_rx.next() => {
-                        match incoming {
-                            Some(Ok(WsMessage::Text(text))) => {
-                                let Ok(parsed) = serde_json::from_str::<LiveServerMessage>(&text) else {
-                                    continue;
-                                };
-                                match parsed {
-                                    LiveServerMessage::Frame { seq, content, meta } => {
-                                        prev_lines = split_frame_lines(&content);
-                                        last_seq = Some(seq);
-                                        resync_pending = false;
-                                        state.last_seq.store(seq, Ordering::Relaxed);
-                                        let cursor = meta_to_cursor(&meta);
-                                        *state.last_cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cursor.clone();
-                                        (sink.on_frame)(content, cursor, window_lines);
-                                    }
-                                    LiveServerMessage::Patch { seq, base, shift, lines, meta } => {
-                                        if prev_lines.is_empty() || last_seq != Some(base) {
-                                            if !resync_pending {
-                                                resync_pending = true;
-                                                let _ = ws_tx.send(send_json(&LiveClientMessage::Resync)).await;
-                                            }
-                                            continue;
-                                        }
-                                        if !apply_patch_lines(&mut prev_lines, shift, &lines) {
-                                            if !resync_pending {
-                                                resync_pending = true;
-                                                let _ = ws_tx.send(send_json(&LiveClientMessage::Resync)).await;
-                                            }
-                                            continue;
-                                        }
-                                        resync_pending = false;
-                                        last_seq = Some(seq);
-                                        state.last_seq.store(seq, Ordering::Relaxed);
-                                        let mut content = prev_lines.join("\n");
-                                        content.push('\n');
-                                        let cursor = meta_to_cursor(&meta);
-                                        *state.last_cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cursor.clone();
-                                        (sink.on_frame)(content, cursor, window_lines);
-                                    }
-                                    LiveServerMessage::Clipboard { text } => {
-                                        if !text.is_empty() {
-                                            (sink.on_clipboard)(text);
-                                        }
-                                    }
-                                    LiveServerMessage::SizeOwner { is_owner, owner } => {
-                                        let was_owner = state.is_owner.swap(is_owner, Ordering::Relaxed);
-                                        if was_owner && !is_owner && !state.releasing.swap(false, Ordering::Relaxed) {
-                                            *state.owner_lost.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
-                                        } else if is_owner {
-                                            state.releasing.store(false, Ordering::Relaxed);
-                                        }
-                                    }
-                                    LiveServerMessage::Transport { grid, .. } => {
-                                        state.transport_grid.store(grid, Ordering::Relaxed);
-                                    }
-                                }
+                            if let DaemonLiveCmd::SetWindow(lines) = cmd {
+                                window_lines = lines.max(50);
                             }
-                            Some(Ok(WsMessage::Ping(payload))) => {
-                                if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
+                            let mut failed_send = false;
+                            for msg in encode_cmd(cmd) {
+                                if !send_timed!(ws_tx, msg) {
+                                    failed_send = true;
                                     break;
                                 }
                             }
-                            Some(Ok(WsMessage::Pong(_)))
-                            | Some(Ok(WsMessage::Binary(_)))
-                            | Some(Ok(WsMessage::Frame(_))) => {}
-                            Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                            if failed_send {
+                                break;
+                            }
+                        }
+                        incoming = ws_rx.next() => {
+                            match incoming {
+                                Some(Ok(WsMessage::Text(text))) => {
+                                    let Ok(parsed) = serde_json::from_str::<LiveServerMessage>(&text) else {
+                                        continue;
+                                    };
+                                    match parsed {
+                                        LiveServerMessage::Frame { seq, content, meta } => {
+                                            prev_lines = split_frame_lines(&content);
+                                            last_seq = Some(seq);
+                                            resync_pending = false;
+                                            state.last_seq.store(seq, Ordering::Relaxed);
+                                            let cursor = meta_to_cursor(&meta);
+                                            *state.last_cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cursor.clone();
+                                            (sink.on_frame)(content, cursor, window_lines);
+                                        }
+                                        LiveServerMessage::Patch { seq, base, shift, lines, meta } => {
+                                            if prev_lines.is_empty() || last_seq != Some(base) {
+                                                if !resync_pending {
+                                                    resync_pending = true;
+                                                    if !send_timed!(ws_tx, send_json(&LiveClientMessage::Resync)) {
+                                                        break;
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            if !apply_patch_lines(&mut prev_lines, shift, &lines) {
+                                                if !resync_pending {
+                                                    resync_pending = true;
+                                                    if !send_timed!(ws_tx, send_json(&LiveClientMessage::Resync)) {
+                                                        break;
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            resync_pending = false;
+                                            last_seq = Some(seq);
+                                            state.last_seq.store(seq, Ordering::Relaxed);
+                                            let mut content = prev_lines.join("\n");
+                                            content.push('\n');
+                                            let cursor = meta_to_cursor(&meta);
+                                            *state.last_cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cursor.clone();
+                                            (sink.on_frame)(content, cursor, window_lines);
+                                        }
+                                        LiveServerMessage::Clipboard { text } => {
+                                            if !text.is_empty() {
+                                                (sink.on_clipboard)(text);
+                                            }
+                                        }
+                                        LiveServerMessage::SizeOwner { is_owner, owner } => {
+                                            let was_owner = state.is_owner.swap(is_owner, Ordering::Relaxed);
+                                            if was_owner && !is_owner && !state.releasing.swap(false, Ordering::Relaxed) {
+                                                *state.owner_lost.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
+                                            } else if is_owner {
+                                                state.releasing.store(false, Ordering::Relaxed);
+                                            }
+                                        }
+                                        LiveServerMessage::Transport { grid, .. } => {
+                                            state.transport_grid.store(grid, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                Some(Ok(WsMessage::Ping(payload))) => {
+                                    if !send_timed!(ws_tx, WsMessage::Pong(payload)) {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(WsMessage::Pong(_)))
+                                | Some(Ok(WsMessage::Binary(_)))
+                                | Some(Ok(WsMessage::Frame(_))) => {}
+                                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                            }
                         }
                     }
                 }
@@ -1055,6 +1081,152 @@ mod tests {
             accepted.load(Ordering::Relaxed) >= 1,
             "expected at least one WS connection established during rapid spawn/stop"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commands_queued_during_connect_are_preserved_not_swallowed() {
+        use axum::extract::ws::WebSocketUpgrade;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+
+        let router = axum::Router::new().route(
+            "/sessions/s-queue/live-ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let entered_tx = entered_tx.clone();
+                let release_rx = release_rx.clone();
+                let seen_tx = seen_tx.clone();
+                async move {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(axum::extract::ws::Message::Text(t))) =
+                            socket.recv().await
+                        {
+                            let _ = seen_tx.send(t.to_string());
+                        }
+                    })
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let endpoint =
+            DaemonEndpoint::new(format!("http://{addr}"), None, crate::daemon::Source::Env);
+        let handle = spawn_daemon_live(
+            endpoint,
+            "s-queue".into(),
+            60,
+            true,
+            StreamSink {
+                on_frame: Box::new(|_, _, _| {}),
+                on_clipboard: Box::new(|_| {}),
+                is_current: Box::new(|| true),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("server must receive upgrade request")
+            .expect("entered_tx dropped");
+
+        // Queue commands before the HTTP 101 upgrade completes.
+        assert!(!handle.is_connected());
+        handle.set_window(120);
+        handle.set_cadence(false);
+        let _ = release_tx.send(());
+
+        let mut saw_window_120 = false;
+        let mut saw_cadence_false = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !(saw_window_120 && saw_cadence_false) {
+            match tokio::time::timeout(Duration::from_millis(200), seen_rx.recv()).await {
+                Ok(Some(msg)) => {
+                    if msg.contains("\"window\"") && msg.contains("120") {
+                        saw_window_120 = true;
+                    }
+                    if msg.contains("\"cadence\"") && msg.contains("false") {
+                        saw_cadence_false = true;
+                    }
+                }
+                _ => continue,
+            }
+        }
+        assert!(
+            saw_window_120,
+            "window=120 queued during connect must not be swallowed"
+        );
+        assert!(
+            saw_cadence_false,
+            "cadence=false queued during connect must not be swallowed"
+        );
+        handle.stop();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_cleanly_even_when_peer_ignores_close() {
+        use axum::extract::ws::WebSocketUpgrade;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<()>();
+        let connected_tx = Arc::new(Mutex::new(Some(connected_tx)));
+
+        let router = axum::Router::new().route(
+            "/sessions/s-close/live-ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let connected_tx = connected_tx.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        if let Some(tx) = connected_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        // Never read or reply to close frames.
+                        let _keep = socket;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    })
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let endpoint =
+            DaemonEndpoint::new(format!("http://{addr}"), None, crate::daemon::Source::Env);
+        let handle = spawn_daemon_live(
+            endpoint,
+            "s-close".into(),
+            60,
+            true,
+            StreamSink {
+                on_frame: Box::new(|_, _, _| {}),
+                on_clipboard: Box::new(|_| {}),
+                is_current: Box::new(|| true),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), connected_rx)
+            .await
+            .expect("client must complete WS upgrade")
+            .expect("connected_tx dropped");
+
+        let t0 = std::time::Instant::now();
+        handle.stop();
+        while !handle.is_failed() && t0.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(handle.is_failed(), "stop() must finish promptly");
+        assert!(t0.elapsed() < WS_CLOSE_TIMEOUT + Duration::from_secs(1));
         server.abort();
     }
 }

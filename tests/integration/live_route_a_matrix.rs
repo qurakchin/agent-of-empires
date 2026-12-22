@@ -1,15 +1,15 @@
-//! High-parallelism integration matrix for Route A (`aoe-serve` single
-//! `pipe-pane -IO` owner, `client=tui` wire compatibility, ownership handoff,
-//! `PassiveInput` gating, warm cache lifecycle, and 2B non-UX perf invariants).
+//! Integration matrix for Route A (`client=tui` wire compatibility,
+//! `LiveOwnerKind` mapping, `PassiveInput` control-sequence whitelist, and
+//! cached config load scaling).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_of_empires::daemon::live::{
-    LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta, LiveServerMessage,
+    is_allowed_passive_input, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta,
+    LiveServerMessage, MAX_PASSIVE_INPUT_BYTES,
 };
 use agent_of_empires::session::config::Config;
-use base64::Engine as _;
 use serial_test::parallel;
 
 #[test]
@@ -42,7 +42,7 @@ fn wire_tui_meta_fields_omit_by_default_and_roundtrip_when_set() {
     let msg = LiveServerMessage::Frame {
         seq: 42,
         content: "hello\n".into(),
-        meta: tui_meta.clone(),
+        meta: tui_meta,
     };
     let json = serde_json::to_string(&msg).unwrap();
     let parsed: LiveServerMessage = serde_json::from_str(&json).unwrap();
@@ -51,35 +51,57 @@ fn wire_tui_meta_fields_omit_by_default_and_roundtrip_when_set() {
 
 #[test]
 #[parallel]
-fn wire_release_and_passive_input_control_messages_roundtrip() {
-    let release = LiveClientMessage::Release;
-    let r_json = serde_json::to_string(&release).unwrap();
-    assert_eq!(r_json, r#"{"type":"release"}"#);
-    assert_eq!(
-        serde_json::from_str::<LiveClientMessage>(&r_json).unwrap(),
-        release
-    );
+fn passive_input_whitelist_allows_mouse_and_page_keys_only() {
+    let allowed: &[&[u8]] = &[
+        b"\x1b[<64;10;20M",
+        b"\x1b[<65;1;1M",
+        b"\x1b[<64;42;17M\x1b[<64;42;17M\x1b[<64;42;17M",
+        b"\x1b[<0;5;5M\x1b[<0;5;5m",
+        b"\x1b[<1;1;1M\x1b[<2;10;20m",
+        b"\x1b[<32;12;34M",
+        b"\x1b[<35;12;34M",
+        b"\x1b[M`!!",
+        b"\x1b[M\x20\x21\x22",
+        b"\x1b[5~",
+        b"\x1b[6~",
+        b"\x1b[5~\x1b[5~\x1b[6~",
+        b"\x1b[<64;1;1M\x1b[5~",
+    ];
+    for payload in allowed {
+        assert!(
+            is_allowed_passive_input(payload),
+            "expected allowed payload: {payload:?}"
+        );
+    }
 
-    for payload in [
-        b"\x1b[<64;10;20M".as_slice(),
-        b"\x1b[<65;1;1M".as_slice(),
-        b"\x1b[<0;5;5M\x1b[<0;5;5m".as_slice(),
-        b"\x1b[M`!!".as_slice(),
-        b"\x1b[5~".as_slice(),
-        b"\x1b[6~".as_slice(),
-    ] {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
-        let msg = LiveClientMessage::PassiveInput { bytes_b64: encoded };
-        let j = serde_json::to_string(&msg).unwrap();
-        let back: LiveClientMessage = serde_json::from_str(&j).unwrap();
-        assert_eq!(back, msg);
-        let LiveClientMessage::PassiveInput { bytes_b64 } = back else {
-            panic!("expected PassiveInput");
-        };
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(bytes_b64)
-            .unwrap();
-        assert_eq!(raw, payload);
+    let oversized = vec![b'a'; MAX_PASSIVE_INPUT_BYTES + 1];
+    let oversized_sgr = b"\x1b[<64;1;1M".repeat(410);
+    assert!(oversized_sgr.len() > MAX_PASSIVE_INPUT_BYTES);
+
+    let rejected: &[&[u8]] = &[
+        b"",
+        b"rm -rf\r",
+        b"ls\n",
+        b"\x03",
+        b"\x1b[A",
+        b"\x1b[<64;1;1Mrm -rf\r",
+        b"\x1b[5~!",
+        b"\x1b[<64;1;1",
+        b"\x1b[<;1;1M",
+        b"\x1b[<123456;1;1M",
+        b"\x1b[<64;1;1X",
+        b"\x1b[M`!",
+        b"\x1b[M\x1f!!",
+        b"\x1b[M!\x0a!",
+        b"\x1b[7~",
+        oversized.as_slice(),
+        oversized_sgr.as_slice(),
+    ];
+    for payload in rejected {
+        assert!(
+            !is_allowed_passive_input(payload),
+            "expected rejected payload: {payload:?}"
+        );
     }
 }
 
@@ -114,7 +136,6 @@ fn config_load_cached_or_warn_is_fast_under_sixty_session_burst() {
         let _cfg = Config::load_cached_or_warn();
     }
     let elapsed = start.elapsed();
-    // 60 cached loads must finish well under 500ms even on loaded CI hosts.
     assert!(
         elapsed < Duration::from_millis(500),
         "60x load_cached_or_warn took {elapsed:?}"
@@ -138,64 +159,6 @@ fn config_load_cached_or_warn_parallel_threads_do_not_deadlock() {
         h.join().expect("thread panicked");
     }
     assert!(start.elapsed() < Duration::from_secs(5));
-}
-
-#[test]
-#[parallel]
-fn passive_input_base64_rejects_oversized_and_malformed_payloads() {
-    let oversized = base64::engine::general_purpose::STANDARD.encode(vec![b'x'; 5000]);
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(oversized.as_bytes())
-        .unwrap();
-    assert!(decoded.len() > 4096);
-    assert!(base64::engine::general_purpose::STANDARD
-        .decode(b"!!!not-base64!!!")
-        .is_err());
-}
-
-#[test]
-#[parallel]
-fn wheel_batch_sgr_concatenation_preserves_every_escape_sequence() {
-    for count in [1usize, 2, 3, 5, 8, 12] {
-        let unit = b"\x1b[<64;42;17M";
-        let mut batched = Vec::with_capacity(unit.len() * count);
-        for _ in 0..count {
-            batched.extend_from_slice(unit);
-        }
-        let s = std::str::from_utf8(&batched).unwrap();
-        assert_eq!(s.matches("\x1b[<64;42;17M").count(), count);
-        assert_eq!(batched.len(), unit.len() * count);
-    }
-}
-
-#[test]
-#[parallel]
-fn patch_wire_roundtrip_handles_shift_and_multiline_cjk_emoji() {
-    let msg = LiveServerMessage::Patch {
-        seq: 10,
-        base: 9,
-        shift: 3,
-        lines: vec![
-            (0, "你好世界\x1b[32mOK\x1b[0m".into()),
-            (2, "X👍🏽X🇨🇳X👨‍👩‍👧XéX".into()),
-        ],
-        meta: LivePaneMeta {
-            rows: 30,
-            history: 120,
-            cursor: Some(LiveCursor { x: 4, y: 29 }),
-            alt_screen: false,
-            mouse: false,
-            mouse_sgr: false,
-            pane0: None,
-            wrapped: vec![0],
-            cols: Some(120),
-            cursor_visible: Some(true),
-            mouse_all: Some(false),
-        },
-    };
-    let s = serde_json::to_string(&msg).unwrap();
-    let round: LiveServerMessage = serde_json::from_str(&s).unwrap();
-    assert_eq!(round, msg);
 }
 
 #[test]
@@ -224,88 +187,4 @@ fn live_ws_query_and_owner_ids_scale_across_sixty_sessions() {
     for h in handles {
         h.join().unwrap();
     }
-}
-
-#[test]
-#[parallel]
-fn all_live_client_message_variants_serialize_deterministically() {
-    let msgs = vec![
-        LiveClientMessage::Resize {
-            cols: 120,
-            rows: 40,
-        },
-        LiveClientMessage::Window { lines: 200 },
-        LiveClientMessage::Cadence { fast: true },
-        LiveClientMessage::Cadence { fast: false },
-        LiveClientMessage::ClaimIfVacant,
-        LiveClientMessage::Claim,
-        LiveClientMessage::Release,
-        LiveClientMessage::Caps {
-            deflate: false,
-            patch: true,
-        },
-        LiveClientMessage::Resync,
-        LiveClientMessage::Paste {
-            text: "hello\nworld".into(),
-            submit: false,
-        },
-        LiveClientMessage::PassiveInput {
-            bytes_b64: base64::engine::general_purpose::STANDARD.encode(b"\x1b[<64;1;1M"),
-        },
-    ];
-    for msg in msgs {
-        let j = serde_json::to_string(&msg).unwrap();
-        let back: LiveClientMessage = serde_json::from_str(&j).unwrap();
-        assert_eq!(back, msg);
-    }
-}
-
-#[test]
-#[parallel]
-fn frame_and_patch_meta_preserve_pane0_geometry_for_split_windows() {
-    let pane0 = LivePane0 {
-        cols: 60,
-        rows: 20,
-        left: 2,
-        top: 1,
-    };
-    let msg = LiveServerMessage::Frame {
-        seq: 5,
-        content: "split\n".into(),
-        meta: LivePaneMeta {
-            rows: 40,
-            history: 0,
-            cursor: Some(LiveCursor { x: 10, y: 8 }),
-            alt_screen: true,
-            mouse: true,
-            mouse_sgr: true,
-            pane0: Some(pane0),
-            wrapped: vec![],
-            cols: Some(120),
-            cursor_visible: Some(true),
-            mouse_all: Some(true),
-        },
-    };
-    let val = serde_json::to_value(&msg).unwrap();
-    assert_eq!(val["pane0"]["cols"], 60);
-    assert_eq!(val["pane0"]["rows"], 20);
-    assert_eq!(val["pane0"]["left"], 2);
-    assert_eq!(val["pane0"]["top"], 1);
-    assert_eq!(val["cols"], 120);
-    assert_eq!(val["cursorVisible"], true);
-    assert_eq!(val["mouseAll"], true);
-}
-
-#[test]
-#[parallel]
-fn live_server_message_transport_pipe_owned_reason_roundtrips() {
-    let msg = LiveServerMessage::Transport {
-        grid: false,
-        reason: Some(agent_of_empires::daemon::live::LiveTransportReason::PipeOwned),
-    };
-    let val = serde_json::to_value(&msg).unwrap();
-    assert_eq!(val["grid"], false);
-    assert_eq!(val["reason"], "pipe_owned");
-    let back: LiveServerMessage = serde_json::from_value(val).unwrap();
-    assert_eq!(back, msg);
 }

@@ -196,7 +196,7 @@ fn test_route_a_tui_passive_wheel_live_typing_and_warm_switch() {
         if !h.capture_screen().contains("LIVE") {
             Ok(())
         } else {
-            Err("still in LIVE mode after Ctrl+]".to_string())
+            Err("still in LIVE mode after Ctrl+Q".to_string())
         }
     });
     h.send_keys("Down");
@@ -297,7 +297,7 @@ fn test_route_a_tui_passive_wheel_live_typing_and_warm_switch() {
     });
     h.send_keys("hello_route_a");
     h.wait_for_timeout("TYPED=hello_route_a", Duration::from_secs(10));
-    // Default live-send exit chord is Ctrl+] (0x1d).
+    // Default live-send exit chord is Ctrl+Q (0x11).
     send_raw_hex(&socket, &tui_session, b"\x11");
     crate::harness::wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
         let owner = show_option(&socket, &agent_a, "@aoe_size_owner");

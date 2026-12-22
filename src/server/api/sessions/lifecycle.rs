@@ -2100,7 +2100,12 @@ async fn stop_with_commit(
 
     let storage = Arc::new(storage);
     let capture_storage = Arc::clone(&storage);
+    let vt_hub = Arc::clone(&state.vt_hub);
     let (effect, pi_update) = match tokio::task::spawn_blocking(move || {
+        vt_hub.evict(&crate::tmux::Session::resolve_name(
+            &instance.id,
+            &instance.title,
+        ));
         // Pi may publish during sandbox shutdown.
         let publication_store = (!instance.uses_pi_session_sidecar())
             .then_some(capture_storage.as_ref() as &dyn crate::session::SessionStore);
@@ -2369,9 +2374,6 @@ async fn stop_session_request(
                 return lifecycle_rejection(&state, &error).expect("known Terminal stop refusal");
             }
         }
-        state
-            .vt_hub
-            .evict(&crate::tmux::Session::resolve_name(&row.id, &row.title));
         let view = if row.is_structured() {
             "structured"
         } else {
@@ -2721,9 +2723,6 @@ pub async fn restart_session(
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
     if let Some(row) = crate::server::api::find_instance(&state, &id).await {
-        state
-            .vt_hub
-            .evict(&crate::tmux::Session::resolve_name(&row.id, &row.title));
         let PoolSession { choice, running } = pool_choice(&row, &body).await;
         // A move within the pool keeps the conversation or does not happen; with no
         // conversation there is nothing to keep, so the move cannot be refused for it.
@@ -4828,8 +4827,15 @@ async fn prepare_agent_session_inner(
     let mut restart_identity = None;
     let result = match hooked {
         Ok(Ok(Some((reservation, mut started, native, hooks, conversation_carry)))) => {
+            let vt_hub = Arc::clone(&state.vt_hub);
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 use crate::session::SessionStore;
+                if preparation == AgentPreparation::Restart {
+                    vt_hub.evict(&crate::tmux::Session::resolve_name(
+                        &started.id,
+                        &started.title,
+                    ));
+                }
                 let generation = reservation.generation;
                 let admitted_extra_args = started.extra_args.clone();
                 let admitted_command = started.command.clone();
@@ -5186,6 +5192,37 @@ mod restart_reason_tests {
         };
         admit_restart(&mut row, &body, true, true).unwrap();
         assert_eq!(row.agent_name, None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rejected_stop_request_does_not_evict_or_close_owner_events() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("term-stop", "/tmp/aoe-term-stop");
+        row.id = "term-stop".into();
+        row.source_profile = "default".into();
+        row.status = Status::Running;
+        let tmux_name = crate::tmux::Session::resolve_name(&row.id, &row.title);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let mut rx = state.vt_hub.subscribe_owner_changes(&tmux_name);
+        let resp = stop_session(
+            State(Arc::clone(&state)),
+            Path("term-stop".into()),
+            axum::body::Bytes::from_static(br#"{"if_highest_seq":1}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        state.vt_hub.notify_owner_changed(&tmux_name, "live-1");
+        assert_eq!(
+            rx.try_recv()
+                .expect("owner_events subscriber must stay live"),
+            "live-1"
+        );
     }
 }
 

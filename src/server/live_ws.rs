@@ -110,7 +110,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -120,10 +122,11 @@ use super::pane::{
     close_early, wait_for_tmux_ready, PaneReadiness, CLOSE_CODE_GOING_AWAY, CLOSE_CODE_PTY_DEAD,
     CLOSE_CODE_TRY_AGAIN_LATER,
 };
+use super::peer::ConnectionPeer;
 use super::AppState;
 use crate::daemon::live::{
-    LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta, LiveServerMessage,
-    LiveTransportReason,
+    is_allowed_passive_input, LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0,
+    LivePaneMeta, LiveServerMessage, LiveTransportReason, MAX_PASSIVE_INPUT_BYTES,
 };
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
@@ -823,13 +826,77 @@ enum CaptureOutcome {
 
 static LIVE_CLIENT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const MAX_PASSIVE_INPUT_BYTES: usize = 4096;
+/// Optional peer identity extracted from connection extensions without failing
+/// requests in unit tests that omit `ConnectInfo`.
+pub struct MaybeConnectionPeer(Option<ConnectionPeer>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectionPeer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<ConnectionPeer>>() {
+            return Ok(Self(Some(*peer)));
+        }
+        if let Some(ConnectInfo(addr)) = parts.extensions.get::<ConnectInfo<std::net::SocketAddr>>()
+        {
+            return Ok(Self(Some(ConnectionPeer::Tcp(*addr))));
+        }
+        Ok(Self(None))
+    }
+}
+
+fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
+    [
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "forwarded",
+        "cf-connecting-ip",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
+/// Only trust `?client=tui` from the owner-only Unix socket or a direct local
+/// loopback TCP connection (or a trusted proxy forwarding a loopback client).
+pub(crate) fn is_trusted_tui_peer(
+    peer: Option<ConnectionPeer>,
+    headers: &HeaderMap,
+    state: &AppState,
+) -> bool {
+    is_trusted_tui_peer_with_proxy(peer, headers, state.behind_tunnel, state.trust_cf_header)
+}
+
+fn is_trusted_tui_peer_with_proxy(
+    peer: Option<ConnectionPeer>,
+    headers: &HeaderMap,
+    behind_tunnel: bool,
+    trust_cf_header: bool,
+) -> bool {
+    match peer {
+        Some(ConnectionPeer::UnixOwner { .. }) => true,
+        Some(ConnectionPeer::Tcp(addr)) => {
+            if !addr.ip().to_canonical().is_loopback() {
+                return false;
+            }
+            if !has_proxy_forwarding_header(headers) {
+                return true;
+            }
+            behind_tunnel
+                && super::ingress::Ingress::resolve(addr, headers, behind_tunnel, trust_cf_header)
+                    .client_ip
+                    .is_loopback()
+        }
+        None => false,
+    }
+}
 
 pub async fn live_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<LiveWsQuery>,
+    peer: MaybeConnectionPeer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     debug!(target: "terminal.ws", session = %id, kind = "live", "ws route entered");
     if let Some(resp) = super::api::cityhall_block(&state) {
@@ -852,7 +919,8 @@ pub async fn live_terminal_ws(
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
     let vt_hub = Some(Arc::clone(&state.vt_hub));
-    let is_tui_client = q.client.as_deref() == Some("tui");
+    let is_tui_client =
+        q.client.as_deref() == Some("tui") && is_trusted_tui_peer(peer.0, &headers, &state);
 
     // Input into the pane is the operator typing in this session, which wakes it.
     let wake = Some((state.clone(), id.clone()));
@@ -915,13 +983,17 @@ pub async fn live_paired_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<LiveWsQuery>,
+    peer: MaybeConnectionPeer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let is_tui_client =
+        q.client.as_deref() == Some("tui") && is_trusted_tui_peer(peer.0, &headers, &state);
     live_shell_ws(
         ws,
         state,
         id,
         q.index,
-        q.client.as_deref() == Some("tui"),
+        is_tui_client,
         "paired-live",
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_paired_if_dead(state, id, inst, index))
@@ -936,13 +1008,17 @@ pub async fn live_container_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<LiveWsQuery>,
+    peer: MaybeConnectionPeer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let is_tui_client =
+        q.client.as_deref() == Some("tui") && is_trusted_tui_peer(peer.0, &headers, &state);
     live_shell_ws(
         ws,
         state,
         id,
         q.index,
-        q.client.as_deref() == Some("tui"),
+        is_tui_client,
         "container-live",
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_container_if_dead(
@@ -1135,7 +1211,7 @@ async fn handle_live_ws_inner(
         PaneReadiness::Ready => {}
         PaneReadiness::Dead => {
             if let Some(hub) = vt_hub.as_ref() {
-                hub.evict(&tmux_name);
+                hub.evict_async(tmux_name.clone()).await;
             }
             warn!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "pane dead, closing 4001");
             close_early(&mut socket, CLOSE_CODE_PTY_DEAD, "pty_dead").await;
@@ -2056,7 +2132,7 @@ async fn handle_live_ws_inner(
                     if dead_probes >= 3 {
                         pane_dead = true;
                         if let Some(hub) = capture_hub.as_ref() {
-                            hub.evict(&capture_tmux);
+                            hub.evict_async(capture_tmux.clone()).await;
                         }
                         let _ = capture_tx
                             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -2131,15 +2207,16 @@ async fn handle_live_ws_inner(
         // Check daemon `shutdown` (not per-connection `capture_cancelled`, which
         // always fires on disconnect).
         #[cfg(unix)]
-        if let (Some(hub), Some(ch)) = (capture_hub.as_ref(), capture_vt.take()) {
-            if transport == LiveTransport::Grid
-                && !pane_dead
-                && !daemon_shutdown.is_cancelled()
-                && ch.is_alive()
-            {
-                hub.retain_warm(&capture_tmux, ch);
+        if let Some(ch) = capture_vt.take() {
+            if let Some(hub) = capture_hub.as_ref().filter(|_| {
+                transport == LiveTransport::Grid
+                    && !pane_dead
+                    && !daemon_shutdown.is_cancelled()
+                    && ch.is_alive()
+            }) {
+                hub.retain_warm_async(capture_tmux.clone(), ch).await;
             } else {
-                drop(ch);
+                let _ = tokio::task::spawn_blocking(move || drop(ch)).await;
             }
         }
         debug!(
@@ -2436,7 +2513,7 @@ async fn handle_live_ws_inner(
                                 else {
                                     continue;
                                 };
-                                if bytes.is_empty() || bytes.len() > MAX_PASSIVE_INPUT_BYTES {
+                                if !is_allowed_passive_input(&bytes) {
                                     continue;
                                 }
                                 let name = tmux_name.clone();
@@ -3933,5 +4010,210 @@ mod tests {
             .unwrap(),
             LiveClientMessage::PassiveInput { .. }
         ));
+    }
+
+    #[test]
+    fn trusted_tui_peer_allows_unix_and_direct_loopback_and_rejects_remote_or_proxied() {
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let empty = HeaderMap::new();
+        let loopback: std::net::SocketAddr = "127.0.0.1:4242".parse().unwrap();
+        let remote: std::net::SocketAddr = "203.0.113.10:5555".parse().unwrap();
+        let unix = ConnectionPeer::UnixOwner { uid: 501 };
+
+        assert!(is_trusted_tui_peer(Some(unix), &empty, &state));
+        assert!(is_trusted_tui_peer(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &empty,
+            &state
+        ));
+        assert!(!is_trusted_tui_peer(
+            Some(ConnectionPeer::Tcp(remote)),
+            &empty,
+            &state
+        ));
+        assert!(!is_trusted_tui_peer(None, &empty, &state));
+
+        let mut proxied_remote = HeaderMap::new();
+        proxied_remote.insert("x-forwarded-for", "203.0.113.10".parse().unwrap());
+        assert!(!is_trusted_tui_peer(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &proxied_remote,
+            &state
+        ));
+
+        assert!(is_trusted_tui_peer_with_proxy(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &empty,
+            true,
+            false
+        ));
+        assert!(!is_trusted_tui_peer_with_proxy(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &proxied_remote,
+            true,
+            false
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn passive_input_enforces_whitelist_and_blocks_remote_spoofing() {
+        use axum::extract::ConnectInfo;
+        use base64::Engine as _;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let mut instance = crate::session::Instance::new("passive", dir.path().to_str().unwrap());
+        instance.id = format!("passive-test-{}", std::process::id());
+        let tmux_name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        struct KillSessionOnDrop(String);
+        impl Drop for KillSessionOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &self.0])
+                    .output();
+            }
+        }
+        let _cleanup = KillSessionOnDrop(tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                &format!("stty raw -echo; exec cat > '{}'", sink.display()),
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(&tmux_name);
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let session = crate::tmux::Session::from_name(&tmux_name);
+        // Prevent the server from arming a real `aoe __vt-pipe` subprocess in unit tests
+        // (where `current_exe()` is the test binary). PassiveInput still exercises the real
+        // WebSocket route, peer trust gate, whitelist, and `send_raw_bytes` delivery.
+        assert!(session.claim_vt_owner("tui-vt-test", crate::tmux::VT_OWNER_TTL));
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let make_router = |peer: ConnectionPeer| {
+                let st = Arc::clone(&state);
+                axum::Router::new()
+                    .route(
+                        "/sessions/{id}/live-ws",
+                        axum::routing::get(live_terminal_ws),
+                    )
+                    .layer(axum::middleware::from_fn(
+                        move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                            req.extensions_mut().insert(ConnectInfo(peer));
+                            next.run(req)
+                        },
+                    ))
+                    .with_state(st)
+            };
+
+            let spawn_srv = |peer: ConnectionPeer| async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let router = make_router(peer);
+                let task = tokio::spawn(async move {
+                    let _ = axum::serve(listener, router).await;
+                });
+                (addr, task)
+            };
+
+            let (unix_addr, unix_srv) = spawn_srv(ConnectionPeer::UnixOwner { uid: 501 }).await;
+            let (remote_addr, remote_srv) =
+                spawn_srv(ConnectionPeer::Tcp("203.0.113.10:5555".parse().unwrap())).await;
+
+            let (mut local_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{unix_addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let (mut remote_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{remote_addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+
+            // Wait for both sockets to be live.
+            let _ = until(&mut local_ws, timeout, "local frame", |v| {
+                v["type"] == "frame"
+            })
+            .await;
+            let _ = until(&mut remote_ws, timeout, "remote frame", |v| {
+                v["type"] == "frame"
+            })
+            .await;
+
+            let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+            let passive_msg = |b: &[u8]| {
+                Ws::Text(
+                    serde_json::json!({
+                        "type": "passive_input",
+                        "bytes_b64": b64(b),
+                    })
+                    .to_string()
+                    .into(),
+                )
+            };
+
+            // 1. Local TUI sending disallowed shell text and mixed sequence must be dropped.
+            ws_send(&mut local_ws, passive_msg(b"rm -rf\r")).await;
+            ws_send(&mut local_ws, passive_msg(b"\x1b[<64;1;1Mrm -rf\r")).await;
+            // 2. Remote peer spoofing ?client=tui sending valid SGR wheel must be dropped.
+            ws_send(&mut remote_ws, passive_msg(b"\x1b[<64;2;3M")).await;
+            // 3. Local TUI sending valid SGR wheel must land without taking size_owner.
+            let valid_wheel = b"\x1b[<64;10;5M";
+            ws_send(&mut local_ws, passive_msg(valid_wheel)).await;
+
+            let deadline = std::time::Instant::now() + timeout;
+            let got = loop {
+                let bytes = std::fs::read(&sink).unwrap_or_default();
+                if bytes.windows(valid_wheel.len()).any(|w| w == valid_wheel) {
+                    break bytes;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "valid passive wheel never arrived in sink; got {bytes:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            assert!(
+                !got.windows(6).any(|w| w == b"rm -rf"),
+                "disallowed payload leaked to pane: {got:?}"
+            );
+            assert!(
+                !got.windows(10).any(|w| w == b"\x1b[<64;2;3M"),
+                "remote spoofed ?client=tui passive input leaked to pane: {got:?}"
+            );
+            assert!(
+                session.size_owner().is_none(),
+                "passive input must not claim @aoe_size_owner"
+            );
+
+            let _ = local_ws.close(None).await;
+            let _ = remote_ws.close(None).await;
+            unix_srv.abort();
+            remote_srv.abort();
+        });
     }
 }
