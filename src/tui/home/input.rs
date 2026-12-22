@@ -8082,7 +8082,7 @@ impl HomeView {
                         self.preview_capture_target.as_deref()
                             == Some(latest_state.tmux_name.as_str())
                     })
-                    .and_then(live_send::LiveCaptureWorker::daemon_live_handle);
+                    .and_then(|w| w.daemon_live_handle_for_session(&latest_state.session_id));
                 let daemon_live_slot = self
                     .preview_capture_worker
                     .as_ref()

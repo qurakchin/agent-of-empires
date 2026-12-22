@@ -938,21 +938,24 @@ fn release_size_owner_for_session(
     identity: Option<(String, String)>,
     fallback: &str,
     owner_id: &str,
-) -> String {
+) -> (String, Option<String>) {
     let Some((id, title)) = identity else {
         crate::tmux::Session::from_name(fallback).release_size_owner(owner_id);
-        return fallback.to_owned();
+        return (fallback.to_owned(), None);
     };
     let generated = crate::tmux::Session::generate_name(&id, &title);
     let resolved = crate::tmux::Session::resolve_name(&id, &title);
     crate::tmux::Session::from_name(&generated).release_size_owner(owner_id);
-    if resolved != generated {
+    let distinct_resolved = if resolved != generated {
         crate::tmux::Session::from_name(&resolved).release_size_owner(owner_id);
-    }
-    if fallback != generated && fallback != resolved {
+        Some(resolved)
+    } else {
+        None
+    };
+    if fallback != generated && distinct_resolved.as_deref() != Some(fallback) {
         crate::tmux::Session::from_name(fallback).release_size_owner(owner_id);
     }
-    generated
+    (generated, distinct_resolved)
 }
 
 pub async fn live_terminal_ws(
@@ -2653,6 +2656,7 @@ async fn handle_live_ws_inner(
                                 .unwrap_or((false, false));
                                 settings.record_owner_resize(resized);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
+                                handoff_from = None;
                                 #[cfg(unix)]
                                 if owned && vt_pipe_owned {
                                     settings.request_grid_rearm();
@@ -2675,11 +2679,12 @@ async fn handle_live_ws_inner(
                                 let identity = read_release_identity(&agent_release_lookup).await;
                                 let fallback = tmux_name.clone();
                                 let who = owner_id.clone();
-                                let release_name = tokio::task::spawn_blocking(move || {
-                                    release_size_owner_for_session(identity, &fallback, &who)
-                                })
-                                .await
-                                .unwrap_or_else(|_| tmux_name.clone());
+                                let (release_name, resolved_name) =
+                                    tokio::task::spawn_blocking(move || {
+                                        release_size_owner_for_session(identity, &fallback, &who)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| (tmux_name.clone(), None));
                                 send_size_owner(
                                     &out_tx,
                                     &settings,
@@ -2690,6 +2695,9 @@ async fn handle_live_ws_inner(
                                 .await;
                                 if let Some(hub) = vt_hub.as_ref() {
                                     hub.notify_owner_changed(&release_name, &owner_id);
+                                    if let Some(resolved) = resolved_name.as_deref() {
+                                        hub.notify_owner_changed(resolved, &owner_id);
+                                    }
                                 }
                                 nudge.notify_one();
                             }
@@ -2812,14 +2820,17 @@ async fn handle_live_ws_inner(
         let identity = read_release_identity(&agent_release_lookup).await;
         let fallback = tmux_name.clone();
         let who = owner_id.clone();
-        let release_name = tokio::task::spawn_blocking(move || {
+        let (release_name, resolved_name) = tokio::task::spawn_blocking(move || {
             release_size_owner_for_session(identity, &fallback, &who)
         })
         .await
-        .unwrap_or_else(|_| tmux_name.clone());
+        .unwrap_or_else(|_| (tmux_name.clone(), None));
         if was_owner {
             if let Some(hub) = vt_hub.as_ref() {
                 hub.notify_owner_changed(&release_name, &owner_id);
+                if let Some(resolved) = resolved_name.as_deref() {
+                    hub.notify_owner_changed(resolved, &owner_id);
+                }
             }
         }
     }
@@ -4912,7 +4923,7 @@ mod tests {
             crate::test_require::skip_or_fail("tmux not available");
             return;
         }
-        let mut instance = crate::session::Instance::new("tui-handoff-test".into(), "/tmp".into());
+        let mut instance = crate::session::Instance::new("tui-handoff-test", "/tmp");
         instance.tool = "shell".into();
         let old_tmux_name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
         let renamed_title = "tui-handoff-renamed".to_string();

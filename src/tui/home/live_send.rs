@@ -2910,11 +2910,25 @@ impl LiveCaptureWorker {
     }
 
     pub(super) fn daemon_live_handle(&self) -> Option<super::daemon_live::DaemonLiveHandle> {
+        let expected_session_id = lock_capture_target(&self.thread_target)
+            .session_id
+            .clone()?;
         self.daemon_live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .filter(|h| !h.is_failed())
+            .filter(|h| !h.is_failed() && h.session_id() == expected_session_id)
+    }
+
+    pub(super) fn daemon_live_handle_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<super::daemon_live::DaemonLiveHandle> {
+        self.daemon_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .filter(|h| !h.is_failed() && h.session_id() == session_id)
     }
 
     pub(super) fn daemon_live_slot(

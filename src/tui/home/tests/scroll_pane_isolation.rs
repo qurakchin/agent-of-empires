@@ -553,11 +553,16 @@ fn alt_screen_batched_wheel_sends_single_passive_input_ws_frame() {
     );
 
     let (mut env, _native_driver) = passive_env_with_cursor(alt_screen_cursor(true, true, true));
-    env.view
+    let target = env.view.preview_capture_target.clone().unwrap_or_default();
+    let capture_worker = env
+        .view
         .preview_capture_worker
-        .as_ref()
-        .expect("capture worker")
-        .set_daemon_live_for_test(Some(handle.clone()));
+        .as_mut()
+        .expect("capture worker");
+    capture_worker.set_target_with_session(&target, Some("s-wheel"), None);
+    let gen = capture_worker.current_generation_for_test();
+    capture_worker.set_daemon_live_for_test(Some(handle.clone()));
+    env.view.preview_cache.capture_generation = gen;
     env.view.preview_scroll_offset = 10;
 
     let handled = env.view.handle_scroll_up_n(50, 10, 5);

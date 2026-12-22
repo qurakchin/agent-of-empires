@@ -489,13 +489,19 @@ fn poll_live_send_takeover_recovers_even_when_projection_drift_ran_first() {
             Some(slot),
         ),
     );
+    let mut saw_claim = false;
     let claim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < claim_deadline {
         if drain1().iter().any(|c| c.contains("ClaimAndResize")) {
+            saw_claim = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(
+        saw_claim,
+        "worker must enter Route A and claim before h1 stops"
+    );
     h1.stop();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while std::time::Instant::now() < deadline
@@ -593,13 +599,19 @@ fn poll_live_send_takeover_rename_recovery_respects_ttl_and_never_steals_web() {
             Some(slot),
         ),
     );
+    let mut saw_claim = false;
     let claim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < claim_deadline {
         if drain1().iter().any(|c| c.contains("ClaimAndResize")) {
+            saw_claim = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(
+        saw_claim,
+        "worker must enter Route A and claim before h1 stops"
+    );
     h1.stop();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while std::time::Instant::now() < deadline
@@ -640,6 +652,187 @@ fn poll_live_send_takeover_rename_recovery_respects_ttl_and_never_steals_web() {
         Some("live-web-1".to_string()),
         "must never steal Web's active lock during rename recovery"
     );
+}
+
+#[test]
+#[serial]
+fn daemon_live_handle_for_session_rejects_stale_other_session_handle() {
+    let mut env = create_test_env_with_sessions(1);
+    let _native_driver = env.view.session_feed.terminal_driver_for_test();
+    let id = install_live_for_first_session(&mut env);
+    let tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
+    let mut worker = crate::tui::home::live_send::LiveCaptureWorker::spawn(std::sync::Arc::new(
+        tokio::sync::Notify::new(),
+    ));
+    let (stale, mut drain_stale) =
+        crate::tui::home::daemon_live::DaemonLiveHandle::mock_connected_for_session_for_test(
+            "other-session",
+        );
+    worker.set_target_with_session(&tmux_name, Some(&id), None);
+    worker.set_daemon_live_for_test(Some(stale));
+    env.view.preview_capture_target = Some(tmux_name.clone());
+    env.view.preview_capture_worker = Some(worker);
+
+    let capture = env.view.preview_capture_worker.as_ref().unwrap();
+    assert!(
+        capture.daemon_live_handle_for_session(&id).is_none(),
+        "stale handle from another session must be rejected on live entry / recovery"
+    );
+    assert!(
+        capture.daemon_live_handle().is_none(),
+        "daemon_live_handle must reject stale handle when thread_target.session_id differs"
+    );
+    env.view
+        .preview_capture_worker
+        .as_mut()
+        .unwrap()
+        .set_target_with_session(&tmux_name, None, None);
+    assert!(
+        env.view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .daemon_live_handle()
+            .is_none(),
+        "daemon_live_handle must fail closed when thread_target.session_id is None"
+    );
+    assert!(
+        drain_stale().is_empty(),
+        "rejected stale handle must never receive commands"
+    );
+}
+
+#[test]
+#[serial]
+fn poll_live_send_takeover_rename_recovery_recovers_over_expired_lock() {
+    if crate::tmux::tmux_command().arg("-V").output().is_err() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut env = create_test_env_with_sessions(1);
+    let _native_driver = env.view.session_feed.terminal_driver_for_test();
+    let id = install_live_for_first_session(&mut env);
+    let old_tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
+    let new_title = "renamed-stale-lock".to_string();
+    let renamed = crate::tmux::Session::generate_name(&id, &new_title);
+    struct KillBoth(String, String);
+    impl Drop for KillBoth {
+        fn drop(&mut self) {
+            for name in [&self.0, &self.1] {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", name])
+                    .output();
+            }
+        }
+    }
+    let _cleanup = KillBoth(old_tmux_name.clone(), renamed.clone());
+    assert!(crate::tmux::tmux_command()
+        .args(["new-session", "-d", "-s", &old_tmux_name, "exec sleep 30"])
+        .status()
+        .expect("create old tmux")
+        .success());
+    let old_session = crate::tmux::Session::from_name(&old_tmux_name);
+    assert!(old_session.claim_size_owner("live-web-1", crate::tmux::SIZE_OWNER_TTL));
+
+    let (h1, mut drain1) =
+        crate::tui::home::daemon_live::DaemonLiveHandle::mock_connected_with_owner_for_test(
+            "sess-stale-rec",
+            "tui-stale-ws-1",
+        );
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(h1.clone())));
+    env.view.live_send_worker = Some(
+        crate::tui::home::live_send::LiveSendWorker::spawn_with_daemon(
+            old_tmux_name.clone(),
+            None,
+            crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
+            false,
+            Some(h1.clone()),
+            Some(slot),
+        ),
+    );
+    let mut saw_claim = false;
+    let claim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < claim_deadline {
+        if drain1().iter().any(|c| c.contains("ClaimAndResize")) {
+            saw_claim = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        saw_claim,
+        "worker must enter Route A and claim before h1 stops"
+    );
+    h1.stop();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while std::time::Instant::now() < deadline
+        && !env
+            .view
+            .live_send_worker
+            .as_ref()
+            .is_some_and(|w| w.lock_lost())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(env
+        .view
+        .live_send_worker
+        .as_ref()
+        .is_some_and(|w| w.lock_lost()));
+
+    // Rename tmux and write an expired lock heartbeat onto the renamed session.
+    assert!(crate::tmux::tmux_command()
+        .args(["rename-session", "-t", &old_tmux_name, &renamed])
+        .status()
+        .expect("rename tmux")
+        .success());
+    let expired_hb = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix epoch")
+        .as_millis() as u64
+        - (crate::tmux::SIZE_OWNER_TTL.as_millis() as u64 + 2_000);
+    assert!(crate::tmux::tmux_command()
+        .args([
+            "set-option",
+            "-t",
+            &format!("={renamed}:"),
+            "@aoe_size_owner",
+            "live-web-stale"
+        ])
+        .status()
+        .expect("set stale owner")
+        .success());
+    assert!(crate::tmux::tmux_command()
+        .args([
+            "set-option",
+            "-t",
+            &format!("={renamed}:"),
+            "@aoe_size_owner_hb",
+            &expired_hb.to_string(),
+        ])
+        .status()
+        .expect("set stale heartbeat")
+        .success());
+    let new_session = crate::tmux::Session::from_name(&renamed);
+    assert!(new_session.active_size_owner().is_none());
+
+    env.view.mutate_instance(&id, |inst| {
+        inst.title = new_title.clone();
+    });
+    let guard = crate::tmux::SessionCacheGuard::capture();
+    guard.force_present(&[renamed.as_str()]);
+
+    assert!(env.view.poll_live_send_takeover());
+    assert!(env.view.live_takeover.is_none());
+    assert!(env.view.info_dialog.is_none());
+    let new_worker = env
+        .view
+        .live_send_worker
+        .as_ref()
+        .expect("recovered worker must spawn over expired lock");
+    wait_for_owner_on_session(&new_session, new_worker.owner_id());
+    assert!(!new_worker.lock_lost());
 }
 
 /// A rename dialog opened on top of live-send (reachable via the right-click menu, which
