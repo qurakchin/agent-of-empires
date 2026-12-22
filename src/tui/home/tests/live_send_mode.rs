@@ -252,7 +252,10 @@ fn drift_check_auto_exits_when_session_renamed() {
     env.view
         .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
     assert!(env.view.live_send.is_none());
-    assert!(env.view.info_dialog.is_some());
+    assert!(
+        env.view.info_dialog.is_none(),
+        "rename exits live mode silently without an InfoDialog"
+    );
 }
 
 /// A rename dialog opened on top of live-send (reachable via the right-click menu, which

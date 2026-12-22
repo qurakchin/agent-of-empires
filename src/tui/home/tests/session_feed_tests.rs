@@ -1378,7 +1378,10 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
         "canonical rename revokes the stale live target"
     );
     assert!(!env.view.is_live_send_capturing());
-    assert!(env.view.info_dialog.is_some());
+    assert!(
+        env.view.info_dialog.is_none(),
+        "rename exits live mode silently without an InfoDialog"
+    );
     assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
     assert_eq!(env.view.pending_paste.as_deref(), Some("rename draft"));
 }

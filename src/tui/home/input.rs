@@ -39,6 +39,14 @@ const EMPTY_TRASH_DROP_FAILED: &str = "drop_failed";
 /// 400ms matches most desktop environments.
 const DOUBLE_CLICK_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(400);
 
+enum LiveSendDrift {
+    /// Session title / tmux name changed (auto-title sync or manual rename).
+    /// Exit live mode silently without popping a modal dialog.
+    Renamed,
+    /// Session deleted or tmux pane vanished; show a modal InfoDialog.
+    Dialog(&'static str),
+}
+
 /// The two synthetic bottom-of-sidebar sections. Their headers look like groups in
 /// `flat_items` but carry sentinel paths, so the section-scoped context-menu actions
 /// resolve which one the cursor is on here instead of repeating the path checks.
@@ -7833,9 +7841,11 @@ impl HomeView {
     fn live_send_projection_drift_reason(
         instance: Option<&crate::session::Instance>,
         state: &live_send::LiveSendState,
-    ) -> Option<&'static str> {
+    ) -> Option<LiveSendDrift> {
         let Some(inst) = instance else {
-            return Some("Session was deleted while live mode was active.");
+            return Some(LiveSendDrift::Dialog(
+                "Session was deleted while live mode was active.",
+            ));
         };
         let current_name = match &state.target {
             live_send::LiveSendTarget::Agent => {
@@ -7854,12 +7864,12 @@ impl HomeView {
             }
         };
         if current_name != state.tmux_name {
-            return Some("Session was renamed while live mode was active.");
+            return Some(LiveSendDrift::Renamed);
         }
         None
     }
 
-    /// `Some(reason)` when the live-send target drifted out from under us since entry:
+    /// `Some(drift)` when the live-send target drifted out from under us since entry:
     /// the instance row was deleted, the title was renamed and the tmux session with it
     /// (a retitle whose tmux rename did not land is not drift, since `resolve_name` still
     /// resolves onto the worker's pane), or the tmux session is gone while our row says
@@ -7867,11 +7877,12 @@ impl HomeView {
     /// tmux, an auxiliary or tool pane through the snapshot's presence, so a target that
     /// died without ever having opened a session is caught too.
     ///
-    /// The caller shows the message verbatim, so phrase it as a user-facing sentence.
-    fn live_send_drift_reason(&self, state: &live_send::LiveSendState) -> Option<&'static str> {
+    /// Renames exit silently so automatic title sync never interrupts the user with a
+    /// modal dialog; deletions and vanished panes still show a user-facing message.
+    fn live_send_drift_reason(&self, state: &live_send::LiveSendState) -> Option<LiveSendDrift> {
         let instance = self.get_instance(&state.session_id);
-        if let Some(reason) = Self::live_send_projection_drift_reason(instance, state) {
-            return Some(reason);
+        if let Some(drift) = Self::live_send_projection_drift_reason(instance, state) {
+            return Some(drift);
         }
         let inst = instance?;
         use crate::session::{AuxiliaryTarget, PanePresence};
@@ -7898,7 +7909,9 @@ impl HomeView {
             ),
         };
         if gone {
-            return Some("tmux pane went away while live mode was active.");
+            return Some(LiveSendDrift::Dialog(
+                "tmux pane went away while live mode was active.",
+            ));
         }
         None
     }
@@ -7909,22 +7922,26 @@ impl HomeView {
         &mut self,
         state: &live_send::LiveSendState,
     ) -> bool {
-        let Some(reason) =
+        let Some(drift) =
             Self::live_send_projection_drift_reason(self.get_instance(&state.session_id), state)
         else {
             return false;
         };
         self.exit_live_send_and_restore_sizing(state);
-        self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+        if let LiveSendDrift::Dialog(reason) = drift {
+            self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+        }
         true
     }
 
     pub(super) fn end_live_send_on_drift(&mut self, state: &live_send::LiveSendState) -> bool {
-        let Some(reason) = self.live_send_drift_reason(state) else {
+        let Some(drift) = self.live_send_drift_reason(state) else {
             return false;
         };
         self.exit_live_send_and_restore_sizing(state);
-        self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+        if let LiveSendDrift::Dialog(reason) = drift {
+            self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+        }
         true
     }
 
