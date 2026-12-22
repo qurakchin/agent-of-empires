@@ -60,6 +60,9 @@ pub(super) struct StreamSink {
     pub(super) on_frame: Box<dyn FnMut(String, Option<PaneCursor>, usize) + Send + 'static>,
     pub(super) on_clipboard: Box<dyn FnMut(String) + Send + 'static>,
     pub(super) is_current: Box<dyn Fn() -> bool + Send + 'static>,
+    /// Invoked once when the stream exits (after `failed` is set to `true`) so the
+    /// capture worker wakes immediately instead of waiting out its idle sleep.
+    pub(super) on_exit: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 /// Cloneable handle to an active or connecting daemon live stream.
@@ -258,6 +261,9 @@ pub(super) fn spawn_daemon_live(
     } else {
         state.failed.store(true, Ordering::Relaxed);
         state.is_owner.store(false, Ordering::Relaxed);
+        if let Some(cb) = sink.on_exit {
+            cb();
+        }
     }
 
     handle
@@ -416,14 +422,24 @@ async fn run_stream(
     let socket = tokio::select! {
         biased;
         _ = state.stop_token.cancelled() => {
+            state.connected.store(false, Ordering::Relaxed);
             state.failed.store(true, Ordering::Relaxed);
+            state.is_owner.store(false, Ordering::Relaxed);
+            if let Some(cb) = sink.on_exit.take() {
+                cb();
+            }
             return;
         }
         res = connect(&endpoint, &path, Some("client=tui")) => match res {
             Ok(socket) => socket,
             Err(err) => {
                 tracing::debug!(target: "tui.daemon_live", session = %session_id, error = %err, "daemon live-ws connect failed; falling back");
+                state.connected.store(false, Ordering::Relaxed);
                 state.failed.store(true, Ordering::Relaxed);
+                state.is_owner.store(false, Ordering::Relaxed);
+                if let Some(cb) = sink.on_exit.take() {
+                    cb();
+                }
                 return;
             }
         },
@@ -598,6 +614,9 @@ async fn run_stream(
     state.connected.store(false, Ordering::Relaxed);
     state.failed.store(true, Ordering::Relaxed);
     state.is_owner.store(false, Ordering::Relaxed);
+    if let Some(cb) = sink.on_exit.take() {
+        cb();
+    }
 }
 
 #[cfg(test)]
@@ -795,6 +814,7 @@ mod tests {
                     c_tx.lock().unwrap().push(text);
                 }),
                 is_current: Box::new(|| true),
+                on_exit: None,
             },
         );
 
@@ -866,6 +886,7 @@ mod tests {
                 on_frame: Box::new(|_, _, _| {}),
                 on_clipboard: Box::new(|_| {}),
                 is_current: Box::new(|| true),
+                on_exit: None,
             },
         );
         tokio::time::timeout(Duration::from_secs(2), accepted_rx)
@@ -990,6 +1011,7 @@ mod tests {
                 }),
                 on_clipboard: Box::new(|_| {}),
                 is_current: Box::new(|| true),
+                on_exit: None,
             },
         );
 
@@ -1067,6 +1089,7 @@ mod tests {
                     on_frame: Box::new(|_, _, _| {}),
                     on_clipboard: Box::new(|_| {}),
                     is_current: Box::new(|| true),
+                    on_exit: None,
                 },
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1133,6 +1156,7 @@ mod tests {
                 on_frame: Box::new(|_, _, _| {}),
                 on_clipboard: Box::new(|_| {}),
                 is_current: Box::new(|| true),
+                on_exit: None,
             },
         );
         tokio::time::timeout(Duration::from_secs(2), entered_rx)
@@ -1213,6 +1237,7 @@ mod tests {
                 on_frame: Box::new(|_, _, _| {}),
                 on_clipboard: Box::new(|_| {}),
                 is_current: Box::new(|| true),
+                on_exit: None,
             },
         );
         tokio::time::timeout(Duration::from_secs(2), connected_rx)
@@ -1228,5 +1253,38 @@ mod tests {
         assert!(handle.is_failed(), "stop() must finish promptly");
         assert!(t0.elapsed() < WS_CLOSE_TIMEOUT + Duration::from_secs(1));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_exit_invokes_on_exit_after_marking_failed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+        let endpoint =
+            DaemonEndpoint::new(format!("http://{addr}"), None, crate::daemon::Source::Env);
+        let handle = spawn_daemon_live(
+            endpoint,
+            "s-exit".into(),
+            60,
+            true,
+            StreamSink {
+                on_frame: Box::new(|_, _, _| {}),
+                on_clipboard: Box::new(|_| {}),
+                is_current: Box::new(|| true),
+                on_exit: Some(Box::new(move || {
+                    let _ = exit_tx.send(());
+                })),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), exit_rx)
+            .await
+            .expect("on_exit must fire promptly when connect fails")
+            .expect("exit_tx dropped");
+        assert!(
+            handle.is_failed(),
+            "handle must already be marked failed when on_exit fires"
+        );
     }
 }

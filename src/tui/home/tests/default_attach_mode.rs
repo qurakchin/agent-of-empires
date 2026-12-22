@@ -292,3 +292,36 @@ fn tui_live_pipe_and_osc52_are_disabled_while_browsing_in_tmux_mode() {
     assert!(!env.view.preview_vt_enabled(Some("pane-a")));
     assert!(!env.view.preview_clipboard_capture_enabled());
 }
+
+#[test]
+#[serial]
+fn route_a_daemon_stream_stays_enabled_under_tmux_browsing_and_live_takeover() {
+    use crate::tui::home::live_send::{LiveTakeover, TakenLive};
+    let mut env = create_test_env_empty();
+    env.view.vt_live_enabled = true;
+    env.view.view_mode = crate::tui::home::ViewMode::Structured;
+    env.view.profile_default_attach_mode = AttachMode::Tmux;
+    env.view.live_send = None;
+    env.view.live_takeover = None;
+
+    // Browsing under AttachMode::Tmux suppresses local pipe-pane, not Route A daemon WS.
+    assert!(!env.view.preview_vt_enabled(Some("pane-a")));
+    assert!(env.view.preview_daemon_stream_enabled());
+
+    // Web live_takeover suppresses local pipe-pane, not Route A daemon WS.
+    env.view.profile_default_attach_mode = AttachMode::LiveSend;
+    env.view.live_takeover = Some(TakenLive {
+        session_id: "s1".into(),
+        tmux_name: "pane-a".into(),
+        taker: LiveTakeover::Web,
+    });
+    assert!(!env.view.preview_vt_enabled(Some("pane-a")));
+    assert!(env.view.preview_daemon_stream_enabled());
+
+    // Disabling vt_live or switching to Terminal mode disables Route A daemon WS.
+    env.view.vt_live_enabled = false;
+    assert!(!env.view.preview_daemon_stream_enabled());
+    env.view.vt_live_enabled = true;
+    env.view.view_mode = crate::tui::home::ViewMode::Terminal;
+    assert!(!env.view.preview_daemon_stream_enabled());
+}

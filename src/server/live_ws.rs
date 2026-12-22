@@ -15,6 +15,11 @@
 //!
 //! Pane JSON shapes are defined in `crate::daemon::live`.
 //! One WebSocket serves each viewer at `/sessions/{id}/live-ws`.
+//! Optional query parameter: `?client=tui` identifies a trusted local TUI
+//! connection arriving over the owner-only Unix socket or direct local
+//! loopback TCP (fail-closed behind a proxy when forwarded headers are absent
+//! or non-loopback). Trusted TUI connections use `tui-*` owner IDs, skip
+//! passive auto-reclaim, and may send whitelisted `passive_input`.
 //!
 //! Server -> client, JSON text frames:
 //!   `{"type":"frame","content":"<ANSI text>","rows":..,"history":..,
@@ -82,6 +87,14 @@
 //!     `window-size latest` restored) when the owner disconnects.
 //!   `{"type":"claim"}`: explicit take-over from a non-owner; steals the
 //!     lock even from a live holder and sizes the window to this client.
+//!   `{"type":"claim_if_vacant"}`: claim the size-owner lock only when vacant,
+//!     without resizing the window.
+//!   `{"type":"release"}`: release this client's size-owner lock without
+//!     closing the live stream.
+//!   `{"type":"passive_input","bytes_b64":"..."}`: forward base64-encoded
+//!     passive navigation/mouse bytes (PageUp/PageDown, X10 mouse, SGR 1006
+//!     mouse) without claiming or stealing `size_owner`. Honored only for
+//!     trusted local non-read-only `?client=tui` connections.
 //!   `{"type":"window","lines":N}`: total capture window (history +
 //!     screen). Clamped to [screen rows, MAX_WINDOW_LINES].
 //!   `{"type":"cadence","fast":bool}`: capture cadence. Fast while the
@@ -857,7 +870,8 @@ fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
 }
 
 /// Only trust `?client=tui` from the owner-only Unix socket or a direct local
-/// loopback TCP connection (or a trusted proxy forwarding a loopback client).
+/// loopback TCP connection. When `behind_tunnel` is enabled, fail closed via
+/// `Ingress::resolve` so missing or non-loopback forwarding headers are denied.
 pub(crate) fn is_trusted_tui_peer(
     peer: Option<ConnectionPeer>,
     headers: &HeaderMap,
@@ -878,13 +892,13 @@ fn is_trusted_tui_peer_with_proxy(
             if !addr.ip().to_canonical().is_loopback() {
                 return false;
             }
-            if !has_proxy_forwarding_header(headers) {
-                return true;
-            }
-            behind_tunnel
-                && super::ingress::Ingress::resolve(addr, headers, behind_tunnel, trust_cf_header)
+            if behind_tunnel {
+                super::ingress::Ingress::resolve(addr, headers, true, trust_cf_header)
                     .client_ip
                     .is_loopback()
+            } else {
+                !has_proxy_forwarding_header(headers)
+            }
         }
         None => false,
     }
@@ -1263,6 +1277,8 @@ async fn handle_live_ws_inner(
     );
     #[cfg(unix)]
     let vt = vt_acquired.and_then(Result::ok);
+    #[cfg(unix)]
+    let vt_is_none = vt.is_none();
     // The grid this socket renders from. The capture loop fills it when a
     // take-over lets a socket that opened on the fallback arm one; resizes
     // read it to reseed that grid.
@@ -1275,7 +1291,7 @@ async fn handle_live_ws_inner(
     #[cfg(unix)]
     let observer_wanted = transport == LiveTransport::Snapshot || clipboard_forward;
     #[cfg(unix)]
-    let osc52 = if observer_wanted && vt.is_none() {
+    let osc52 = if observer_wanted && vt_is_none {
         let name = tmux_name.clone();
         tokio::task::spawn_blocking(move || crate::tmux::vt::Osc52Channel::acquire(&name))
             .await
@@ -1300,7 +1316,7 @@ async fn handle_live_ws_inner(
     #[cfg(unix)]
     let mut capture_osc52 = osc52;
     #[cfg(unix)]
-    let mut capture_vt = vt.clone();
+    let mut capture_vt = vt;
     #[cfg(unix)]
     let capture_slot = Arc::clone(&vt_slot);
     let capture_hub = vt_hub.clone();
@@ -1412,11 +1428,18 @@ async fn handle_live_ws_inner(
             // Other viewers keep their own handles.
             #[cfg(unix)]
             if rearmed_vt && !capture_settings.is_owner.load(Ordering::Relaxed) {
-                capture_vt = None;
+                let old_vt = capture_vt.take();
                 vt_rx = None;
-                // Drop outside the guard so channel teardown does not run under the mutex.
+                // Drop outside the guard and off async workers so channel teardown
+                // never blocks Tokio on tmux fork or reader.join().
                 let released = capture_slot.lock().unwrap().take();
-                drop(released);
+                if old_vt.is_some() || released.is_some() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        drop(old_vt);
+                        drop(released);
+                    })
+                    .await;
+                }
                 rearmed_vt = false;
             }
             // A take-over freed the pipe another process held when this socket
@@ -1837,6 +1860,9 @@ async fn handle_live_ws_inner(
                                     &capture_owner,
                                 )
                                 .await;
+                                if let Some(hub) = capture_hub.as_ref() {
+                                    hub.notify_owner_changed(&capture_tmux, &capture_owner);
+                                }
                             }
                         }
                     }
@@ -2207,16 +2233,38 @@ async fn handle_live_ws_inner(
         // Check daemon `shutdown` (not per-connection `capture_cancelled`, which
         // always fires on disconnect).
         #[cfg(unix)]
-        if let Some(ch) = capture_vt.take() {
-            if let Some(hub) = capture_hub.as_ref().filter(|_| {
-                transport == LiveTransport::Grid
-                    && !pane_dead
-                    && !daemon_shutdown.is_cancelled()
-                    && ch.is_alive()
-            }) {
-                hub.retain_warm_async(capture_tmux.clone(), ch).await;
-            } else {
-                let _ = tokio::task::spawn_blocking(move || drop(ch)).await;
+        {
+            let slot_vt = capture_slot.lock().unwrap().take();
+            let osc52_exit = capture_osc52.take();
+            if let Some(ch) = capture_vt.take() {
+                if let Some(hub) = capture_hub.as_ref().filter(|_| {
+                    transport == LiveTransport::Grid
+                        && !pane_dead
+                        && !daemon_shutdown.is_cancelled()
+                        && ch.is_alive()
+                }) {
+                    hub.retain_warm_async(capture_tmux.clone(), ch).await;
+                    if slot_vt.is_some() || osc52_exit.is_some() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            drop(slot_vt);
+                            drop(osc52_exit);
+                        })
+                        .await;
+                    }
+                } else {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        drop(ch);
+                        drop(slot_vt);
+                        drop(osc52_exit);
+                    })
+                    .await;
+                }
+            } else if slot_vt.is_some() || osc52_exit.is_some() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(slot_vt);
+                    drop(osc52_exit);
+                })
+                .await;
             }
         }
         debug!(
@@ -2589,6 +2637,13 @@ async fn handle_live_ws_inner(
 
     capture_stop.cancel();
     let _ = capture_task.await;
+    #[cfg(unix)]
+    {
+        let leftover_vt = vt_slot.lock().unwrap().take();
+        if let Some(ch) = leftover_vt {
+            let _ = tokio::task::spawn_blocking(move || drop(ch)).await;
+        }
+    }
     drop(out_tx);
     let _ = send_task.await;
     if let Some(wake) = wake {
@@ -2598,14 +2653,17 @@ async fn handle_live_ws_inner(
     // Release only this viewer's size lease. The last owner restores
     // window-size latest; another viewer's lease remains untouched.
     {
+        let was_owner = settings.is_owner.load(Ordering::Relaxed);
         let name = tmux_name.clone();
         let who = owner_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
             crate::tmux::Session::from_name(&name).release_size_owner(&who);
         })
         .await;
-        if let Some(hub) = vt_hub.as_ref() {
-            hub.notify_owner_changed(&tmux_name, &owner_id);
+        if was_owner {
+            if let Some(hub) = vt_hub.as_ref() {
+                hub.notify_owner_changed(&tmux_name, &owner_id);
+            }
         }
     }
     debug!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "live ws closed");
@@ -4041,9 +4099,24 @@ mod tests {
             &state
         ));
 
+        let mut proxied_loopback = HeaderMap::new();
+        proxied_loopback.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
         assert!(is_trusted_tui_peer_with_proxy(
+            Some(unix),
+            &empty,
+            true,
+            false
+        ));
+        // Behind a tunnel, missing forwarding headers fail closed (matching Ingress::resolve).
+        assert!(!is_trusted_tui_peer_with_proxy(
             Some(ConnectionPeer::Tcp(loopback)),
             &empty,
+            true,
+            false
+        ));
+        assert!(is_trusted_tui_peer_with_proxy(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &proxied_loopback,
             true,
             false
         ));
@@ -4214,6 +4287,139 @@ mod tests {
             let _ = remote_ws.close(None).await;
             unix_srv.abort();
             remote_srv.abort();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn passive_viewer_disconnect_does_not_broadcast_owner_change_while_owner_disconnect_does() {
+        use axum::extract::ConnectInfo;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut instance =
+            crate::session::Instance::new("owner-bcast", dir.path().to_str().unwrap());
+        instance.id = format!("owner-bcast-{}", std::process::id());
+        let tmux_name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        struct KillSessionOnDrop(String);
+        impl Drop for KillSessionOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &self.0])
+                    .output();
+            }
+        }
+        let _cleanup = KillSessionOnDrop(tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                "exec sleep 30",
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let session = crate::tmux::Session::from_name(&tmux_name);
+        assert!(session.claim_vt_owner("tui-vt-test", crate::tmux::VT_OWNER_TTL));
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+        let mut owner_rx = state.vt_hub.subscribe_owner_changes(&tmux_name);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let st = Arc::clone(&state);
+            let router = axum::Router::new()
+                .route(
+                    "/sessions/{id}/live-ws",
+                    axum::routing::get(live_terminal_ws),
+                )
+                .layer(axum::middleware::from_fn(
+                    move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(ConnectionPeer::UnixOwner { uid: 501 }));
+                        next.run(req)
+                    },
+                ))
+                .with_state(st);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            // 1. Passive viewer connects and disconnects without claiming ownership.
+            let (mut passive_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut passive_ws, timeout, "passive frame", |v| {
+                v["type"] == "frame"
+            })
+            .await;
+            let _ = passive_ws.close(None).await;
+            drop(passive_ws);
+
+            let passive_ev =
+                tokio::time::timeout(Duration::from_millis(250), owner_rx.recv()).await;
+            assert!(
+                passive_ev.is_err(),
+                "passive viewer disconnect must not broadcast owner_changed, got {passive_ev:?}"
+            );
+
+            // 2. Active owner claims and then disconnects; owner_changed must fire.
+            let (mut owner_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut owner_ws, timeout, "owner frame", |v| {
+                v["type"] == "frame"
+            })
+            .await;
+            ws_send(
+                &mut owner_ws,
+                Ws::Text(serde_json::json!({"type": "claim"}).to_string().into()),
+            )
+            .await;
+            let _ = until(&mut owner_ws, timeout, "size_owner true", |v| {
+                v["type"] == "size_owner" && v["is_owner"] == true
+            })
+            .await;
+            let claim_ev = tokio::time::timeout(Duration::from_secs(2), owner_rx.recv())
+                .await
+                .expect("claim must broadcast owner_changed")
+                .expect("owner_rx closed");
+            assert!(
+                claim_ev.starts_with("tui-"),
+                "unexpected claim owner id: {claim_ev}"
+            );
+
+            let _ = owner_ws.close(None).await;
+            drop(owner_ws);
+            let release_ev = tokio::time::timeout(Duration::from_secs(2), owner_rx.recv())
+                .await
+                .expect("owner disconnect must broadcast owner_changed")
+                .expect("owner_rx closed");
+            assert_eq!(release_ev, claim_ev);
+
+            srv.abort();
         });
     }
 }

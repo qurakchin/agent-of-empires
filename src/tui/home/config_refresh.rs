@@ -123,6 +123,7 @@ impl HomeView {
         self.profile_default_attach_mode = config.session.default_attach_mode;
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
+            worker.set_daemon_stream_enabled(self.preview_daemon_stream_enabled());
             worker.set_clipboard_capture_enabled(self.preview_clipboard_capture_enabled());
         }
         self.idle_decay_window =

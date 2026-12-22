@@ -7802,6 +7802,7 @@ impl HomeView {
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_live(false);
             worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
+            worker.set_daemon_stream_enabled(self.preview_daemon_stream_enabled());
             worker.set_clipboard_capture_enabled(self.preview_clipboard_capture_enabled());
         }
         // Leave the capture worker running: the same pane is still previewed, just at the

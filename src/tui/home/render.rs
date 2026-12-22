@@ -2736,6 +2736,7 @@ impl HomeView {
         let worker = self.split_capture_worker.get_or_insert_with(|| {
             let worker = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
             worker.set_vt_enabled(false);
+            worker.set_daemon_stream_enabled(false);
             worker
         });
         if self.split_capture_target.as_deref() != Some(target.as_str()) {
@@ -2926,6 +2927,13 @@ impl HomeView {
         self.profile_default_attach_mode != crate::session::AttachMode::Tmux
             || self.live_send.is_some()
     }
+    /// Whether the preview may subscribe to the daemon's shared live-ws stream (Route A).
+    /// Unlike local `pipe-pane` (`preview_vt_enabled`), a passive daemon subscription does
+    /// not hold any local pipe and therefore stays active across `live_takeover` and
+    /// `AttachMode::Tmux` browsing.
+    pub(super) fn preview_daemon_stream_enabled(&self) -> bool {
+        self.vt_live_enabled && !matches!(self.view_mode, ViewMode::Terminal)
+    }
     /// Whether the preview of `target` may read through the VT pipe. Shell terminals and
     /// a pane another surface took over use capture-pane; the latter lets the new owner
     /// arm the pipe, which this process's lease would otherwise hold.
@@ -2973,6 +2981,7 @@ impl HomeView {
             // repaint can expose a PROMPT_EOL_MARK to a pipe-pane seed, producing a false
             // frame before the grid reconciles. Slower, but no seed handoff.
             worker.set_vt_enabled(self.preview_vt_enabled(desired.as_deref()));
+            worker.set_daemon_stream_enabled(self.preview_daemon_stream_enabled());
             worker.set_clipboard_capture_enabled(self.preview_clipboard_capture_enabled());
             self.preview_capture_worker = Some(worker);
         }
@@ -3045,6 +3054,7 @@ impl HomeView {
             worker.set_live(live);
             worker.set_forward_empty(forward_empty);
             worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
+            worker.set_daemon_stream_enabled(self.preview_daemon_stream_enabled());
             worker.set_clipboard_capture_enabled(self.preview_clipboard_capture_enabled());
         }
     }

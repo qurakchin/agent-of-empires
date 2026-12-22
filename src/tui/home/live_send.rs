@@ -643,6 +643,17 @@ impl LiveSendWorker {
                 (h.is_connected() && lease.is_valid()).then_some(h)
             });
             if let Some(handle) = daemon_live {
+                let record_owner_lost = |kind_opt: Option<crate::daemon::live::LiveOwnerKind>| {
+                    let taker = match kind_opt {
+                        Some(crate::daemon::live::LiveOwnerKind::Web) => LiveTakeover::Web,
+                        Some(crate::daemon::live::LiveOwnerKind::Tui) => LiveTakeover::Tui,
+                        _ => LiveTakeover::Other,
+                    };
+                    *thread_owner_lost_kind
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(taker);
+                    thread_lock_lost.store(true, Ordering::Relaxed);
+                };
                 // Claim immediately without resizing; the first Resize message sets geometry.
                 let mut claimed = handle.claim_and_resize(0, 0);
                 let mut last_pin_check = std::time::Instant::now();
@@ -651,15 +662,7 @@ impl LiveSendWorker {
                         break;
                     }
                     if let Some(kind_opt) = handle.take_owner_lost() {
-                        let taker = match kind_opt {
-                            Some(crate::daemon::live::LiveOwnerKind::Web) => LiveTakeover::Web,
-                            Some(crate::daemon::live::LiveOwnerKind::Tui) => LiveTakeover::Tui,
-                            _ => LiveTakeover::Other,
-                        };
-                        *thread_owner_lost_kind
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(taker);
-                        thread_lock_lost.store(true, Ordering::Relaxed);
+                        record_owner_lost(kind_opt);
                         break;
                     }
                     match rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -669,25 +672,16 @@ impl LiveSendWorker {
                                 batch.push(msg);
                             }
                             if let Some(kind_opt) = handle.take_owner_lost() {
-                                let taker = match kind_opt {
-                                    Some(crate::daemon::live::LiveOwnerKind::Web) => {
-                                        LiveTakeover::Web
-                                    }
-                                    Some(crate::daemon::live::LiveOwnerKind::Tui) => {
-                                        LiveTakeover::Tui
-                                    }
-                                    _ => LiveTakeover::Other,
-                                };
-                                *thread_owner_lost_kind
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(taker);
-                                thread_lock_lost.store(true, Ordering::Relaxed);
+                                record_owner_lost(kind_opt);
                                 break;
                             }
                             let lock_lost = thread_lock_lost.load(Ordering::Relaxed);
                             let actions = coalesce(batch);
                             for action in actions {
+                                if let Some(kind_opt) = handle.take_owner_lost() {
+                                    record_owner_lost(kind_opt);
+                                    break;
+                                }
                                 if !lease.is_valid() || handle.is_failed() {
                                     break;
                                 }
@@ -708,6 +702,15 @@ impl LiveSendWorker {
                                     TmuxAction::Paste(text) => {
                                         // TUI Paste never auto-submits with Enter.
                                         if !handle.send_paste(text.clone(), false) {
+                                            if let Some(kind_opt) = handle.take_owner_lost() {
+                                                record_owner_lost(kind_opt);
+                                                break;
+                                            }
+                                            if thread_lock_lost.load(Ordering::Relaxed)
+                                                || !lease.is_valid()
+                                            {
+                                                break;
+                                            }
                                             let _ = dispatch_via_fork(
                                                 &session,
                                                 &TmuxAction::Paste(text),
@@ -722,6 +725,15 @@ impl LiveSendWorker {
                                         // translates CSI arrows to SS3 using server-side DECCKM.
                                         let bytes = encode_action_bytes(&other, false);
                                         if !bytes.is_empty() && !handle.send_input(bytes) {
+                                            if let Some(kind_opt) = handle.take_owner_lost() {
+                                                record_owner_lost(kind_opt);
+                                                break;
+                                            }
+                                            if thread_lock_lost.load(Ordering::Relaxed)
+                                                || !lease.is_valid()
+                                            {
+                                                break;
+                                            }
                                             let _ = dispatch_via_fork(
                                                 &session, &other, false, None, None,
                                             );
@@ -748,15 +760,7 @@ impl LiveSendWorker {
                     }
                 }
                 if let Some(kind_opt) = handle.take_owner_lost() {
-                    let taker = match kind_opt {
-                        Some(crate::daemon::live::LiveOwnerKind::Web) => LiveTakeover::Web,
-                        Some(crate::daemon::live::LiveOwnerKind::Tui) => LiveTakeover::Tui,
-                        _ => LiveTakeover::Other,
-                    };
-                    *thread_owner_lost_kind
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(taker);
-                    thread_lock_lost.store(true, Ordering::Relaxed);
+                    record_owner_lost(kind_opt);
                 }
                 if !thread_lock_lost.load(Ordering::Relaxed) && !handle.is_failed() {
                     let _ = handle.release();
@@ -1348,6 +1352,10 @@ pub(in crate::tui) struct LiveCaptureWorker {
     /// the render reconcile at spawn and on config refresh, and read each cycle, so
     /// toggling off tears down an armed channel and falls back in place.
     vt_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the worker may subscribe to the daemon's shared live-ws stream (Route A).
+    /// Separate from `vt_enabled` so `live_takeover` and `AttachMode::Tmux` browsing only
+    /// suppress local `pipe-pane` while keeping the passive daemon stream active.
+    daemon_stream_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Native runtime grant captured for the next VT arm. Existing and queued channels
     /// revalidate the same generation before they can install pane input.
     vt_lease: std::sync::Arc<std::sync::Mutex<Option<crate::tui::session_feed::NativeInputLease>>>,
@@ -1612,6 +1620,7 @@ impl LiveCaptureWorker {
         // Spawned enabled; the render reconcile pushes the real `[tmux] vt_live` value
         // right after spawn and on every config refresh, so the worker never reads config.
         let vt_enabled = Arc::new(AtomicBool::new(true));
+        let daemon_stream_enabled = Arc::new(AtomicBool::new(true));
         let vt_lease = Arc::new(Mutex::new(None));
         // Start disabled until the render reconcile publishes the Clipboard Pass-through
         // setting, so a new worker never runs an observer before it is configured.
@@ -1631,6 +1640,7 @@ impl LiveCaptureWorker {
         let wake_thread = wake.clone();
         let stop_flag = stop.clone();
         let clipboard_cell = clipboard.clone();
+        let daemon_stream_enabled_cell = daemon_stream_enabled.clone();
         #[cfg(unix)]
         let vt_enabled_cell = vt_enabled.clone();
         #[cfg(unix)]
@@ -1788,7 +1798,7 @@ impl LiveCaptureWorker {
                     && lines > 0
                     && !name.is_empty()
                     && !super::daemon_live::e2e_gate_active()
-                    && vt_enabled_cell.load(Ordering::Relaxed)
+                    && daemon_stream_enabled_cell.load(Ordering::Relaxed)
                     && target.session_id.is_some();
                 let daemon_endpoint_now = daemon_endpoint_thread
                     .lock()
@@ -1894,6 +1904,10 @@ impl LiveCaptureWorker {
                                             )
                                     })
                                 },
+                                on_exit: Some({
+                                    let nudge_cb = nudge_thread.clone();
+                                    Box::new(move || signal_capture_wake(&nudge_cb))
+                                }),
                             },
                         );
                         *daemon_live_thread
@@ -2420,6 +2434,7 @@ impl LiveCaptureWorker {
             stop,
             clipboard,
             vt_enabled,
+            daemon_stream_enabled,
             vt_lease,
             clipboard_capture_enabled,
             cycles,
@@ -2455,6 +2470,18 @@ impl LiveCaptureWorker {
     pub(in crate::tui) fn set_vt_enabled(&self, enabled: bool) {
         let prev = self
             .vt_enabled
+            .swap(enabled, std::sync::atomic::Ordering::Relaxed);
+        if prev != enabled {
+            self.nudge();
+        }
+    }
+
+    /// Push whether Route A daemon live-ws subscriptions are permitted. Separate from
+    /// [`Self::set_vt_enabled`] so passive daemon viewing stays active even when local
+    /// `pipe-pane` ownership is suppressed.
+    pub(in crate::tui) fn set_daemon_stream_enabled(&self, enabled: bool) {
+        let prev = self
+            .daemon_stream_enabled
             .swap(enabled, std::sync::atomic::Ordering::Relaxed);
         if prev != enabled {
             self.nudge();
