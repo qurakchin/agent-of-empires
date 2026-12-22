@@ -281,7 +281,9 @@ impl DaemonLiveHandle {
         }
         #[cfg(test)]
         if let Some(rem) = &self.fail_after_input_sends {
-            let prev = rem.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            // `try_update` needs Rust 1.99, newer than the MSRV (1.95) and the Nix toolchain.
+            #[allow(deprecated)]
+            let prev = rem.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n > 0).then(|| n - 1)
             });
             if prev.is_err() {

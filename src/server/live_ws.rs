@@ -694,7 +694,7 @@ fn holder_update(
 
 async fn read_size_holder(tmux_name: &str) -> Option<String> {
     let name = tmux_name.to_string();
-    tokio::task::spawn_blocking(move || crate::tmux::Session::from_name(&name).size_owner())
+    tokio::task::spawn_blocking(move || crate::tmux::Session::from_name(&name).active_size_owner())
         .await
         .ok()
         .flatten()
@@ -2514,6 +2514,14 @@ async fn handle_live_ws_inner(
                                     settings.window_lines.store(floor, Ordering::Relaxed);
                                 }
                                 if read_only {
+                                    send_size_owner(
+                                        &out_tx,
+                                        &settings,
+                                        &tmux_name,
+                                        false,
+                                        &owner_id,
+                                    )
+                                    .await;
                                     nudge.notify_one();
                                     continue;
                                 }
@@ -2523,7 +2531,7 @@ async fn handle_live_ws_inner(
                                 // it sends `claim`.
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
-                                let handoff = handoff_from.clone();
+                                let handoff = handoff_from.take();
                                 #[cfg(unix)]
                                 let resize_vt = vt_slot.lock().unwrap().clone();
                                 let owned = tokio::task::spawn_blocking(move || {
@@ -2551,9 +2559,6 @@ async fn handle_live_ws_inner(
                                 })
                                 .await
                                 .unwrap_or(false);
-                                if owned {
-                                    handoff_from = None;
-                                }
                                 settings.record_owner_resize(owned);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 #[cfg(unix)]
@@ -2591,7 +2596,7 @@ async fn handle_live_ws_inner(
                                 // tmux.
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
-                                let handoff = handoff_from.clone();
+                                let handoff = handoff_from.take();
                                 let owned = tokio::task::spawn_blocking(move || {
                                     let handoff_refs: Vec<&str> =
                                         handoff.as_deref().into_iter().collect();
@@ -2604,9 +2609,6 @@ async fn handle_live_ws_inner(
                                 })
                                 .await
                                 .unwrap_or(false);
-                                if owned {
-                                    handoff_from = None;
-                                }
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 #[cfg(unix)]
                                 if owned && vt_pipe_owned {
