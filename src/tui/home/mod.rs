@@ -3,6 +3,7 @@
 pub(crate) mod bindings;
 mod config_refresh;
 mod creation;
+mod daemon_live;
 mod dialogs;
 #[cfg(test)]
 mod file_watch_tests;

@@ -5539,6 +5539,7 @@ impl HomeView {
     /// capture-window scroll, which reaches real scrollback there. In live-send the key
     /// rides the ordered `LiveSendWorker` to stay in sequence with typed keystrokes; in
     /// passive preview it goes out as a one-shot fork. True when forwarded.
+    #[allow(dead_code)]
     fn forward_wheel_to_preview(&self, up: bool, col: u16, row: u16) -> bool {
         if self.selected_is_trashed() {
             return false;
@@ -5595,13 +5596,62 @@ impl HomeView {
                 return true;
             }
         }
+        // Route A: when the daemon live stream is connected, send passive mouse/wheel
+        // bytes through `aoe-serve`'s shared pipe-pane without stealing `size_owner`
+        // or forking `tmux send-keys`.
+        if let Some(worker) = self.preview_capture_worker.as_ref() {
+            let bytes = live_send::encode_passive_key_bytes(&key);
+            if !bytes.is_empty() && worker.send_passive_input_if_daemon(bytes) {
+                worker.waker().wake_for_input();
+                return true;
+            }
+        }
         let Some(lease) = self.session_feed.native_input_lease() else {
             return false;
         };
+        let wake = self
+            .preview_capture_worker
+            .as_ref()
+            .map(live_send::LiveCaptureWorker::waker);
         let Some(receipt) = &self.active_preview_cache().input_receipt else {
             return false;
         };
-        live_send::send_key_oneshot(target, receipt.clone(), key, lease)
+        live_send::send_key_oneshot(target, receipt.clone(), key, lease, wake)
+    }
+
+    /// Forward `count` batched wheel notches in one payload (1 WS frame or 1 fork).
+    fn forward_wheel_to_preview_n(&self, up: bool, col: u16, row: u16, count: usize) -> bool {
+        if self.selected_is_trashed() || count == 0 {
+            return false;
+        }
+        let Some(cursor) = self.active_preview_cursor() else {
+            return false;
+        };
+        let Some(single) = wheel_forward_key(&cursor, up, self.preview_text_view, col, row) else {
+            return false;
+        };
+        let batched = if count == 1 {
+            single
+        } else {
+            match single {
+                live_send::TmuxKey::HexBytes(bytes) => {
+                    let mut out = Vec::with_capacity(bytes.len() * count);
+                    for _ in 0..count {
+                        out.extend_from_slice(&bytes);
+                    }
+                    live_send::TmuxKey::HexBytes(out)
+                }
+                live_send::TmuxKey::NamedRepeat { name, count: per } => {
+                    live_send::TmuxKey::NamedRepeat {
+                        name,
+                        count: per.saturating_mul(count),
+                    }
+                }
+                live_send::TmuxKey::Named(name) => live_send::TmuxKey::NamedRepeat { name, count },
+                other => other,
+            }
+        };
+        self.send_to_preview_pane(batched)
     }
 
     /// The previewed agent's cursor when a mouse button event over the preview should go
@@ -5729,7 +5779,17 @@ impl HomeView {
     }
 
     pub fn handle_scroll_up(&mut self, col: u16, row: u16) -> bool {
-        const STEP: u16 = 3;
+        self.handle_scroll_up_n(col, row, 1)
+    }
+
+    pub fn handle_scroll_up_n(&mut self, col: u16, row: u16, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let count = count.clamp(1, 8);
+        let step: u16 = 3u16.saturating_mul(count as u16);
+        #[allow(non_snake_case)]
+        let STEP: u16 = step;
         // Settings is a full-screen takeover with its own scrollable fields panel, so the
         // wheel drives it wherever the now-hidden list/preview rects were. Checked before
         // the routing below, which would swallow the wheel via `has_dialog()`.
@@ -5787,7 +5847,7 @@ impl HomeView {
         }
         // Full-screen app: send the wheel to it rather than scrolling the irrelevant
         // normal-buffer capture. Fires in live-send and passive preview.
-        if self.forward_wheel_to_preview(true, col, row) {
+        if self.forward_wheel_to_preview_n(true, col, row, count) {
             self.preview_scroll_offset = 0;
             return true;
         }
@@ -7216,7 +7276,17 @@ impl HomeView {
 
     /// Route a mouse-wheel-down at (col, row); see handle_scroll_up.
     pub fn handle_scroll_down(&mut self, col: u16, row: u16) -> bool {
-        const STEP: u16 = 3;
+        self.handle_scroll_down_n(col, row, 1)
+    }
+
+    pub fn handle_scroll_down_n(&mut self, col: u16, row: u16, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let count = count.clamp(1, 8);
+        let step: u16 = 3u16.saturating_mul(count as u16);
+        #[allow(non_snake_case)]
+        let STEP: u16 = step;
         // Settings takeover owns the wheel; see handle_scroll_up.
         if let Some(view) = &mut self.settings_view {
             return view.handle_wheel_scroll(false);
@@ -7274,7 +7344,7 @@ impl HomeView {
         }
         // Mirror handle_scroll_up: a full-screen app gets the wheel
         // forwarded rather than moving the preview's capture window.
-        if self.forward_wheel_to_preview(false, col, row) {
+        if self.forward_wheel_to_preview_n(false, col, row, count) {
             self.preview_scroll_offset = 0;
             return true;
         }
@@ -7723,6 +7793,13 @@ impl HomeView {
             .take()
             .map(|state| state.session_id.unwrap_or(state.tmux_name));
         self.live_send_worker = None;
+        // Immediately drop live cadence and VT/OSC52 pipe ownership so Web UI does
+        // not wait for the next preview render frame.
+        if let Some(worker) = self.preview_capture_worker.as_ref() {
+            worker.set_live(false);
+            worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
+            worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
+        }
         // Leave the capture worker running: the same pane is still previewed, just at the
         // idle cadence, which the render reconcile retunes.
         self.live_send_last_resize = None;
@@ -7866,6 +7943,7 @@ impl HomeView {
         };
         let lock_lost = worker.lock_lost();
         let shell_took_over = worker.shell_took_over();
+        let owner_lost_kind = worker.owner_lost_kind();
         if !lock_lost && !worker.pane_lost() && !shell_took_over {
             return false;
         }
@@ -7895,9 +7973,10 @@ impl HomeView {
         if self.end_live_send_on_drift(&state) {
             return true;
         }
-        let owner = crate::tmux::Session::from_name(&state.tmux_name).size_owner();
-        let taker =
-            live_send::LiveTakeover::from_owner_id(owner.as_ref().map(|(id, _)| id.as_str()));
+        let taker = owner_lost_kind.unwrap_or_else(|| {
+            let owner = crate::tmux::Session::from_name(&state.tmux_name).size_owner();
+            live_send::LiveTakeover::from_owner_id(owner.as_ref().map(|(id, _)| id.as_str()))
+        });
         self.teardown_live_send();
         self.note_live_takeover(live_send::TakenLive {
             session_id: state.session_id,

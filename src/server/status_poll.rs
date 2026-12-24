@@ -104,7 +104,8 @@ pub(super) async fn flush_passive_transition_writes(
         let storage_profile = profile.clone();
         let transition = transition.clone();
         let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let storage = crate::session::Storage::open(&storage_profile, file_watch)?;
+            let mut storage = crate::session::Storage::open(&storage_profile, file_watch)?;
+            storage.set_suppress_self_watch_echo(true);
             transition.update_with_snapshot(&storage, |insts, _| {
                 for inst in insts.iter_mut() {
                     if inst.is_structured() {
@@ -625,7 +626,6 @@ pub(super) async fn status_poll_loop_observed(
             )
         })
         .await;
-
         let updated = match updated {
             Ok(updated) => updated,
             Err(error) => {
@@ -707,7 +707,7 @@ pub(super) async fn status_poll_loop_observed(
                 live_synced_ids.insert(update.instance_id.clone());
                 state.runtime.work.spawn(
                     "server.live_title_sync",
-                    crate::session::title_sync::apply_live_title_update(state.clone(), update),
+                    crate::server::smart_rename::apply_live_title_update(state.clone(), update),
                 );
             }
             for change in changes {
@@ -746,6 +746,19 @@ pub(super) async fn status_poll_loop_observed(
 mod tests {
     use super::*;
 
+    #[test]
+    fn next_poll_period_uses_hysteresis_backoff_and_recovery() {
+        let base = STATUS_POLL_BASE_SUBSCRIBED_MS;
+        assert_eq!(next_poll_period(base, 500, 350, 0), (500, 1));
+        assert_eq!(next_poll_period(base, 500, 350, 1), (1_000, 0));
+        assert_eq!(next_poll_period(base, 1_000, 350, 0), (1_000, 1));
+        assert_eq!(next_poll_period(base, 1_000, 350, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 400, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 150, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 80, 1), (1_250, 0));
+        assert_eq!(next_poll_period(base, 500, 50, 0), (500, 0));
+    }
+
     async fn flush_test_rows(
         instances: &mut Vec<Instance>,
         bundles: std::collections::HashMap<String, PassiveTransitionWrites>,
@@ -765,19 +778,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    #[test]
-    fn next_poll_period_uses_hysteresis_backoff_and_recovery() {
-        let base = STATUS_POLL_BASE_SUBSCRIBED_MS;
-        assert_eq!(next_poll_period(base, 500, 350, 0), (500, 1));
-        assert_eq!(next_poll_period(base, 500, 350, 1), (1_000, 0));
-        assert_eq!(next_poll_period(base, 1_000, 350, 0), (1_000, 1));
-        assert_eq!(next_poll_period(base, 1_000, 350, 1), (1_500, 0));
-        assert_eq!(next_poll_period(base, 1_500, 400, 1), (1_500, 0));
-        assert_eq!(next_poll_period(base, 1_500, 150, 1), (1_500, 0));
-        assert_eq!(next_poll_period(base, 1_500, 80, 1), (1_250, 0));
-        assert_eq!(next_poll_period(base, 500, 50, 0), (500, 0));
     }
 
     #[test]

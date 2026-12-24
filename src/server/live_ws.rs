@@ -122,14 +122,13 @@ use crate::daemon::live::{
 };
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
-/// Capture cadence while the client is at the live edge. Matches the
-/// TUI's live-send fast interval: tight enough that typed echo feels
-/// attach-like, while the content dedup keeps idle panes free.
-const CAPTURE_INTERVAL_FAST_MS: u64 = 50;
+/// Capture cadence while the client is at the live edge. Capped at 100ms (<=10 forks/s)
+/// so fallback capture-pane cannot overwhelm tmux under high load (#5795).
+const CAPTURE_INTERVAL_FAST_MS: u64 = 100;
 /// Cadence while the client reads scrollback or is backgrounded. The
 /// scrolled-up window can be thousands of lines, so frames are big;
-/// at this rate a streaming agent costs at most a few frames per second.
-const CAPTURE_INTERVAL_IDLE_MS: u64 = 250;
+/// at this rate a streaming agent costs at most 2 frames per second.
+const CAPTURE_INTERVAL_IDLE_MS: u64 = 500;
 /// Minimum gap between snapshot samples. This caps a spewing pane at roughly
 /// 60fps instead of continuously forking capture-pane.
 const FRAME_MIN_INTERVAL_MS: u64 = 16;
@@ -161,9 +160,10 @@ const FRESH_SEED_MAX_AGE: Duration = Duration::from_secs(1);
 /// its lease lapse within one TTL.
 #[cfg(unix)]
 const GRID_REARM_WINDOW: Duration = Duration::from_secs(crate::tmux::VT_OWNER_TTL.as_secs() * 2);
-/// Gap between those arming attempts.
+/// Gap between those arming attempts. Raised to 1000ms to prevent contested panes
+/// from hammering tmux with repeated arm/capture sequences (#5795).
 #[cfg(unix)]
-const GRID_REARM_RETRY: Duration = Duration::from_millis(250);
+const GRID_REARM_RETRY: Duration = Duration::from_millis(1000);
 /// Gap between snapshot observer arming retries. A refused attempt runs five
 /// tmux commands (pane list, owner read, claim, guarded arm, release) and
 /// spawns and joins one reader thread, so this interval bounds that cost.
@@ -810,10 +810,13 @@ enum CaptureOutcome {
 
 static LIVE_CLIENT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+const MAX_PASSIVE_INPUT_BYTES: usize = 4096;
+
 pub async fn live_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(q): Query<LiveWsQuery>,
 ) -> impl IntoResponse {
     debug!(target: "terminal.ws", session = %id, kind = "live", "ws route entered");
     if let Some(resp) = super::api::cityhall_block(&state) {
@@ -838,6 +841,8 @@ pub async fn live_terminal_ws(
     let daemon_read_only = state.read_only;
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
+    let vt_hub = Some(Arc::clone(&state.vt_hub));
+    let is_tui_client = q.client.as_deref() == Some("tui");
 
     match target {
         Some((tmux_name, instance, enter_delay_ms)) => ws
@@ -860,6 +865,8 @@ pub async fn live_terminal_ws(
                                 wake,
                                 selected: (!read_only).then_some(InputSelection::Agent(instance)),
                                 kind,
+                                vt_hub,
+                                is_tui_client,
                             },
                             shutdown,
                             LiveTransport::Grid,
@@ -885,19 +892,32 @@ pub struct TerminalIndexQuery {
     pub index: u32,
 }
 
+/// Query parameters accepted by live terminal WebSocket routes.
+/// `index` selects the paired terminal instance (>= 1 for additional web tabs, #2437).
+/// `client=tui` marks a local TUI subscriber so its owner id uses `tui-*` and
+/// it receives lossless `PaneCursor` fields plus `passive_input` support.
+#[derive(Deserialize, Default)]
+pub struct LiveWsQuery {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub client: Option<String>,
+}
+
 /// Live view for the paired host shell (TerminalSession). Mirrors the
 /// paired PTY route's pane revival so a dead shell heals on reconnect.
 pub async fn live_paired_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(q): Query<TerminalIndexQuery>,
+    Query(q): Query<LiveWsQuery>,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
         state,
         id,
         q.index,
+        q.client.as_deref() == Some("tui"),
         "paired-live",
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_paired_if_dead(state, id, inst, index))
@@ -911,13 +931,14 @@ pub async fn live_container_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(q): Query<TerminalIndexQuery>,
+    Query(q): Query<LiveWsQuery>,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
         state,
         id,
         q.index,
+        q.client.as_deref() == Some("tui"),
         "container-live",
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_container_if_dead(
@@ -942,6 +963,7 @@ async fn live_shell_ws(
     state: Arc<AppState>,
     id: String,
     index: u32,
+    is_tui_client: bool,
     kind: &'static str,
     respawn: RespawnFn,
 ) -> axum::response::Response {
@@ -1016,6 +1038,7 @@ async fn live_shell_ws(
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
     let wake = Some((state.clone(), id.clone()));
+    let vt_hub = Some(Arc::clone(&state.vt_hub));
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
             let _ = work
@@ -1029,6 +1052,8 @@ async fn live_shell_ws(
                             wake,
                             selected,
                             kind: LiveKind::Shell,
+                            vt_hub,
+                            is_tui_client,
                         },
                         shutdown,
                         LiveTransport::Snapshot,
@@ -1040,13 +1065,16 @@ async fn live_shell_ws(
         .into_response()
 }
 
-/// Where a pane's input goes: whether this viewer may type, and the session it belongs to,
-/// so accepted input clears that row's Ignore marker.
+/// Where a pane's input goes: whether this viewer may type, the session it belongs to,
+/// so accepted input clears that row's Ignore marker, the daemon warm hub, and whether
+/// this viewer is a local TUI client.
 struct LiveInput {
     read_only: bool,
     wake: Option<(Arc<AppState>, String)>,
     selected: Option<InputSelection>,
     kind: LiveKind,
+    vt_hub: Option<Arc<super::vt_hub::VtHub>>,
+    is_tui_client: bool,
 }
 
 /// What a socket's pane belongs to, which decides how losing it is told to the browser.
@@ -1243,6 +1271,8 @@ async fn handle_live_ws_inner(
         wake,
         selected,
         kind,
+        vt_hub,
+        is_tui_client,
     } = input;
     if matches!(kind, LiveKind::Agent { stopped: true, .. }) {
         let name = tmux_name.clone();
@@ -1259,6 +1289,9 @@ async fn handle_live_ws_inner(
     match wait_for_tmux_ready(&tmux_name).await {
         PaneReadiness::Ready => {}
         PaneReadiness::Dead => {
+            if let Some(hub) = vt_hub.as_ref() {
+                hub.evict(&tmux_name);
+            }
             warn!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "pane dead, closing 4001");
             close_early(&mut socket, CLOSE_CODE_PTY_DEAD, "pty_dead").await;
             return;
@@ -1287,12 +1320,16 @@ async fn handle_live_ws_inner(
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
+    let owner_prefix = if is_tui_client { "tui" } else { "live" };
     let owner_id = format!(
-        "live-{}",
+        "{owner_prefix}-{}",
         LIVE_CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     // Wakes the capture loop out of its inter-capture sleep.
     let nudge = Arc::new(tokio::sync::Notify::new());
+    let mut owner_rx_task = vt_hub
+        .as_ref()
+        .map(|hub| hub.subscribe_owner_changes(&tmux_name));
 
     #[cfg(unix)]
     let config = crate::session::config::Config::load_or_warn();
@@ -1370,6 +1407,8 @@ async fn handle_live_ws_inner(
     let mut capture_vt = vt.clone();
     #[cfg(unix)]
     let capture_slot = Arc::clone(&vt_slot);
+    let capture_hub = vt_hub.clone();
+    let daemon_shutdown = shutdown.clone();
     let capture_stop = shutdown.child_token();
     let capture_cancelled = capture_stop.clone();
     let capture_route = route.clone();
@@ -1399,6 +1438,7 @@ async fn handle_live_ws_inner(
             }
             close_unbound_input(&capture_tx, &capture_cancelled).await;
         };
+        let mut pane_dead = false;
         #[cfg(unix)]
         let mut osc52_seen = capture_osc52
             .as_ref()
@@ -1466,9 +1506,40 @@ async fn handle_live_ws_inner(
         let mut last_reclaim = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
         let mut last_holder_check = std::time::Instant::now();
         let mut capture_lost = false;
+        let mut owner_rx = owner_rx_task.take();
+        let mut force_owner_check = false;
         loop {
             if capture_cancelled.is_cancelled() {
                 break;
+            }
+            let mut owner_event = std::mem::take(&mut force_owner_check);
+            if let Some(rx) = owner_rx.as_mut() {
+                let mut closed = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(origin) if origin != capture_owner => {
+                            owner_event = true;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            owner_event = true;
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed {
+                    owner_rx = None;
+                }
+            }
+            if owner_event {
+                // Force immediate ownership re-check without waiting for the heartbeat.
+                last_heartbeat = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
+                last_reclaim = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
+                last_holder_check = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
             }
             // Whatever demoted this socket, a re-armed grid is not its to keep.
             // Other viewers keep their own handles.
@@ -1913,8 +1984,10 @@ async fn handle_live_ws_inner(
                             .await;
                         }
                     }
-                    // Auto-reclaim.
+                    // Auto-reclaim (Web viewers only: TUI preview sockets never passively claim
+                    // or fight over `@aoe_size_owner`; TUI claims explicitly via `Claim` in live-send).
                     else if !read_only
+                        && !is_tui_client
                         && !capture_settings.is_owner.load(Ordering::Relaxed)
                         && capture_settings.fast.load(Ordering::Relaxed)
                         && last_reclaim.elapsed() >= SIZE_OWNER_HEARTBEAT
@@ -2223,9 +2296,18 @@ async fn handle_live_ws_inner(
                         let json = match patch {
                             Some((changed, shift)) => {
                                 stats.patches += 1;
-                                patch_json(&changed, shift, seq, frame.1.as_ref(), &frame.2)
+                                patch_json(
+                                    &changed,
+                                    shift,
+                                    seq,
+                                    frame.1.as_ref(),
+                                    &frame.2,
+                                    is_tui_client,
+                                )
                             }
-                            None => frame_json(&frame.0, frame.1.as_ref(), seq, &frame.2),
+                            None => {
+                                frame_json(&frame.0, frame.1.as_ref(), seq, &frame.2, is_tui_client)
+                            }
                         };
                         last_sent = Some((lines.iter().map(|l| l.to_string()).collect(), history));
                         stats.publishes += 1;
@@ -2261,6 +2343,10 @@ async fn handle_live_ws_inner(
                         if capture_cancelled.is_cancelled() {
                             break;
                         }
+                        pane_dead = true;
+                        if let Some(hub) = capture_hub.as_ref() {
+                            hub.evict(&capture_tmux);
+                        }
                         let _ = capture_tx
                             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                                 code: CLOSE_CODE_PTY_DEAD,
@@ -2279,6 +2365,28 @@ async fn handle_live_ws_inner(
                 wake = tokio::select! {
                     biased;
                     _ = capture_cancelled.cancelled() => break,
+                    _ = async {
+                        match owner_rx.as_mut() {
+                            Some(rx) => loop {
+                                match rx.recv().await {
+                                    Ok(origin) if origin == capture_owner => continue,
+                                    Ok(_)
+                                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        break;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            },
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        // `recv().await` already consumed the broadcast event (or lag notice),
+                        // so top-of-loop `try_recv()` sees Empty; force an immediate re-check.
+                        force_owner_check = true;
+                        Wake::Nudge
+                    }
                     w = async {
                         match idle_rx {
                             Some(rx) => wait_for_activity(&capture_settings, &capture_nudge, rx, sample_started).await,
@@ -2318,6 +2426,26 @@ async fn handle_live_ws_inner(
                         reason: reason.into(),
                     })))
                     .await;
+            }
+        }
+        // Keep the live `VtChannel` warm for rapid session switching / reconnects
+        // instead of immediately tearing down `pipe-pane`. In Route A every
+        // `LiveTransport::Grid` subscriber shares the single daemon `VtChannel` via
+        // `REGISTRY`, so retaining on disconnect is intentional even when this socket
+        // was a passive viewer or lost `size_owner` (so warm A->B->A stays ~0ms).
+        // Check daemon `shutdown` (not per-connection `capture_cancelled`, which
+        // always fires on disconnect).
+        #[cfg(unix)]
+        if let (Some(hub), Some(ch)) = (capture_hub.as_ref(), capture_vt.take()) {
+            if transport == LiveTransport::Grid
+                && !pane_dead
+                && !capture_lost
+                && !daemon_shutdown.is_cancelled()
+                && ch.is_alive()
+            {
+                hub.retain_warm(&capture_tmux, ch);
+            } else {
+                drop(ch);
             }
         }
         debug!(
@@ -2493,6 +2621,11 @@ async fn handle_live_ws_inner(
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
+                                if owned {
+                                    if let Some(hub) = vt_hub.as_ref() {
+                                        hub.notify_owner_changed(&tmux_name, &owner_id);
+                                    }
+                                }
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Window { lines } => {
@@ -2530,6 +2663,11 @@ async fn handle_live_ws_inner(
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
+                                if owned {
+                                    if let Some(hub) = vt_hub.as_ref() {
+                                        hub.notify_owner_changed(&tmux_name, &owner_id);
+                                    }
+                                }
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Claim => {
@@ -2575,6 +2713,62 @@ async fn handle_live_ws_inner(
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
+                                if owned {
+                                    if let Some(hub) = vt_hub.as_ref() {
+                                        hub.notify_owner_changed(&tmux_name, &owner_id);
+                                    }
+                                }
+                                nudge.notify_one();
+                            }
+                            LiveClientMessage::Release => {
+                                if read_only || !settings.is_owner.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                settings.is_owner.store(false, Ordering::Relaxed);
+                                settings.screen_cols.store(0, Ordering::Relaxed);
+                                settings.screen_rows.store(0, Ordering::Relaxed);
+                                let name = tmux_name.clone();
+                                let who = owner_id.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    crate::tmux::Session::from_name(&name).release_size_owner(&who);
+                                })
+                                .await;
+                                send_size_owner(&out_tx, &settings, &tmux_name, false, &owner_id).await;
+                                if let Some(hub) = vt_hub.as_ref() {
+                                    hub.notify_owner_changed(&tmux_name, &owner_id);
+                                }
+                                nudge.notify_one();
+                            }
+                            LiveClientMessage::PassiveInput { bytes_b64 } => {
+                                if read_only || !is_tui_client {
+                                    continue;
+                                }
+                                // Pre-check encoded length before allocating/decoding.
+                                if bytes_b64.len() > MAX_PASSIVE_INPUT_BYTES * 4 / 3 + 4 {
+                                    continue;
+                                }
+                                use base64::Engine as _;
+                                let Ok(bytes) = base64::engine::general_purpose::STANDARD
+                                    .decode(bytes_b64.as_bytes())
+                                else {
+                                    continue;
+                                };
+                                if bytes.is_empty() || bytes.len() > MAX_PASSIVE_INPUT_BYTES {
+                                    continue;
+                                }
+                                let Some(route) = route.clone() else {
+                                    continue;
+                                };
+                                let name = tmux_name.clone();
+                                let wake_on_input = wake.as_ref().map(|wake| wake.requests.clone());
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    route.send_bytes(&name, &bytes, || {
+                                        if let Some(requests) = wake_on_input {
+                                            let _ = requests.try_send(());
+                                        }
+                                    })
+                                })
+                                .await;
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Caps { deflate, patch } => {
@@ -2663,6 +2857,9 @@ async fn handle_live_ws_inner(
             sizing.release(&crate::tmux::Session::from_name(&name), &who);
         })
         .await;
+        if let Some(hub) = vt_hub.as_ref() {
+            hub.notify_owner_changed(&tmux_name, &owner_id);
+        }
     }
     debug!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "live ws closed");
 }
@@ -2915,17 +3112,29 @@ fn live_json(message: &LiveServerMessage) -> String {
 }
 
 /// The geometry, cursor and mode fields every frame and patch carries.
-fn frame_meta(cursor: Option<&crate::tmux::PaneCursor>, wrapped: &[u32]) -> LivePaneMeta {
+fn frame_meta(
+    cursor: Option<&crate::tmux::PaneCursor>,
+    wrapped: &[u32],
+    include_tui_meta: bool,
+) -> LivePaneMeta {
     // The cursor is pane relative while composited content uses the window grid.
     let pane0 = cursor.and_then(|c| c.composite_pane0);
     let (origin_x, origin_y) = pane0.map_or((0, 0), |p| (p.left, p.top));
+    let wire_cursor = if include_tui_meta {
+        cursor.map(|c| LiveCursor {
+            x: c.x.saturating_add(origin_x),
+            y: c.y.saturating_add(origin_y),
+        })
+    } else {
+        cursor.filter(|c| c.visible).map(|c| LiveCursor {
+            x: c.x.saturating_add(origin_x),
+            y: c.y.saturating_add(origin_y),
+        })
+    };
     LivePaneMeta {
         rows: cursor.map_or(0, |c| c.pane_height),
         history: cursor.map_or(0, |c| c.history_size),
-        cursor: cursor.filter(|c| c.visible).map(|c| LiveCursor {
-            x: c.x.saturating_add(origin_x),
-            y: c.y.saturating_add(origin_y),
-        }),
+        cursor: wire_cursor,
         // Full-screen (alternate-screen) mouse apps have no capturable scrollback; the client
         // forwards the wheel to the app instead of widening the capture window.
         alt_screen: cursor.is_some_and(|c| c.alternate_on),
@@ -2938,6 +3147,15 @@ fn frame_meta(cursor: Option<&crate::tmux::PaneCursor>, wrapped: &[u32]) -> Live
             top: p.top,
         }),
         wrapped: wrapped.to_vec(),
+        cols: include_tui_meta
+            .then(|| cursor.map(|c| c.pane_width))
+            .flatten(),
+        cursor_visible: include_tui_meta
+            .then(|| cursor.map(|c| c.visible))
+            .flatten(),
+        mouse_all: include_tui_meta
+            .then(|| cursor.map(|c| c.mouse_all))
+            .flatten(),
     }
 }
 
@@ -2948,13 +3166,14 @@ fn patch_json(
     seq: u64,
     cursor: Option<&crate::tmux::PaneCursor>,
     wrapped: &[u32],
+    include_tui_meta: bool,
 ) -> String {
     live_json(&LiveServerMessage::Patch {
         seq,
         base: seq - 1,
         shift,
         lines: changed.iter().map(|(i, row)| (*i, (*row).into())).collect(),
-        meta: frame_meta(cursor, wrapped),
+        meta: frame_meta(cursor, wrapped, include_tui_meta),
     })
 }
 
@@ -2963,11 +3182,12 @@ fn frame_json(
     cursor: Option<&crate::tmux::PaneCursor>,
     seq: u64,
     wrapped: &[u32],
+    include_tui_meta: bool,
 ) -> String {
     live_json(&LiveServerMessage::Frame {
         seq,
         content: content.into(),
-        meta: frame_meta(cursor, wrapped),
+        meta: frame_meta(cursor, wrapped, include_tui_meta),
     })
 }
 
@@ -3342,9 +3562,15 @@ mod tests {
             position_reliable: true,
             composite_pane0: None,
         };
-        let v: serde_json::Value =
-            serde_json::from_str(&patch_json(&[(1, "B"), (3, "e")], 1, 7, Some(&cursor), &[]))
-                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&patch_json(
+            &[(1, "B"), (3, "e")],
+            1,
+            7,
+            Some(&cursor),
+            &[],
+            false,
+        ))
+        .unwrap();
         assert_eq!(v["type"], "patch");
         assert_eq!(v["seq"], 7);
         assert_eq!(v["base"], 6);
@@ -3397,13 +3623,13 @@ mod tests {
         let screen: String = (0..50)
             .map(|i| format!("\x1b[38;5;208mline {i} with some agent output text\x1b[0m\n"))
             .collect();
-        let frame1 = frame_json(&screen, None, 1, &[]);
+        let frame1 = frame_json(&screen, None, 1, &[], false);
         // Frame 2.
         let scrolled = format!(
             "{}\x1b[38;5;208mline 50 with some agent output text\x1b[0m\n",
             screen.split_once('\n').unwrap().1
         );
-        let frame2 = frame_json(&scrolled, None, 2, &[]);
+        let frame2 = frame_json(&scrolled, None, 2, &[], false);
 
         let mut d = FrameDeflater::new();
         let c1 = d.frame(&frame1).unwrap();
@@ -3803,6 +4029,8 @@ mod tests {
                                     wake: None,
                                     selected: None,
                                     kind: LiveKind::Shell,
+                                    vt_hub: None,
+                                    is_tui_client: false,
                                 },
                                 shutdown,
                                 LiveTransport::Grid,
@@ -4002,6 +4230,8 @@ mod tests {
                                 wake: None,
                                 selected,
                                 kind,
+                                vt_hub: None,
+                                is_tui_client: false,
                             },
                             shutdown,
                             transport,
@@ -5043,5 +5273,50 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn frame_meta_omits_tui_fields_for_web_and_preserves_hidden_cursor_for_tui() {
+        let cursor = crate::tmux::PaneCursor {
+            x: 7,
+            y: 3,
+            visible: false,
+            pane_width: 140,
+            pane_height: 42,
+            history_size: 500,
+            alternate_on: true,
+            mouse_tracking: true,
+            mouse_sgr: true,
+            mouse_all: true,
+            position_reliable: true,
+            composite_pane0: None,
+        };
+
+        let web_meta = frame_meta(Some(&cursor), &[], false);
+        assert!(web_meta.cursor.is_none());
+        assert!(web_meta.cols.is_none());
+        assert!(web_meta.cursor_visible.is_none());
+        assert!(web_meta.mouse_all.is_none());
+
+        let tui_meta = frame_meta(Some(&cursor), &[], true);
+        assert_eq!(tui_meta.cursor, Some(LiveCursor { x: 7, y: 3 }));
+        assert_eq!(tui_meta.cols, Some(140));
+        assert_eq!(tui_meta.cursor_visible, Some(false));
+        assert_eq!(tui_meta.mouse_all, Some(true));
+    }
+
+    #[test]
+    fn release_and_passive_input_parse_cleanly() {
+        assert!(matches!(
+            serde_json::from_str::<LiveClientMessage>(r#"{"type":"release"}"#).unwrap(),
+            LiveClientMessage::Release
+        ));
+        assert!(matches!(
+            serde_json::from_str::<LiveClientMessage>(
+                r#"{"type":"passive_input","bytes_b64":"G1s8NjQ7MTsxTQ=="}"#
+            )
+            .unwrap(),
+            LiveClientMessage::PassiveInput { .. }
+        ));
     }
 }

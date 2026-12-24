@@ -99,7 +99,7 @@ pub fn is_always_yolo(name: &str) -> bool {
 
 /// Whether `command` is a known transparent PTY wrapper for `tool` that preserves
 /// the underlying agent's terminal UI, ready markers, and input box.
-pub(crate) fn is_transparent_agent_wrapper(tool: &str, command: &str) -> bool {
+pub fn is_transparent_agent_wrapper(tool: &str, command: &str) -> bool {
     let Some(first) = command.split_whitespace().next() else {
         return false;
     };

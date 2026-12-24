@@ -244,14 +244,20 @@ impl HomeView {
             .preview_capture_worker
             .as_ref()
             .map(live_send::LiveCaptureWorker::waker);
+        let daemon_live = self
+            .preview_capture_worker
+            .as_ref()
+            .filter(|_| self.preview_capture_target.as_deref() == Some(tmux_name.as_str()))
+            .and_then(live_send::LiveCaptureWorker::daemon_live_handle);
         // The worker owns both the native lease and any recovery pin.
-        self.live_send_worker = Some(live_send::LiveSendWorker::spawn_for_pane(
+        self.live_send_worker = Some(live_send::LiveSendWorker::spawn_with_daemon(
             tmux_name,
             capture_wake,
             lease,
             pinned_pane,
             Some(input_pane),
             watch_shell,
+            daemon_live,
         ));
         // Start every live-mode entry (including a switch from another
         // session) with a disarmed leader menu, so a half-entered chord

@@ -552,6 +552,9 @@ pub(in crate::tui) struct LiveSendWorker {
     /// after entry, so a web "take over" wins instead of ping-ponging.
     lock_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pane_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Exact taker reported by the daemon stream when ownership was lost externally.
+    owner_lost_kind: std::sync::Arc<std::sync::Mutex<Option<LiveTakeover>>>,
+    /// Set by the worker as it stops, because a shell replaced the agent.
     shell_took_over: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set by the worker when resize-window fails or times out. Paint consumes
     /// the flag and schedules a bounded retry for the same geometry.
@@ -559,6 +562,10 @@ pub(in crate::tui) struct LiveSendWorker {
 }
 
 impl LiveSendWorker {
+    /// `capture_wake` requests an early preview capture after each dispatched batch.
+    /// The target process may not have echoed the input yet. `watch_shell` stops an
+    /// unpinned worker once a shell replaced the pane's program.
+    /// Optional daemon live stream handle when connected to `aoe-serve`.
     #[cfg(test)]
     pub(super) fn spawn(
         tmux_name: String,
@@ -577,6 +584,7 @@ impl LiveSendWorker {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn spawn_for_pane(
         tmux_name: String,
         capture_wake: Option<LiveCaptureWake>,
@@ -585,11 +593,33 @@ impl LiveSendWorker {
         input_receipt: Option<crate::session::LegacyToolObservation>,
         watch_shell: bool,
     ) -> Self {
+        Self::spawn_with_daemon(
+            tmux_name,
+            capture_wake,
+            lease,
+            pinned_pane,
+            input_receipt,
+            watch_shell,
+            None,
+        )
+    }
+
+    pub(super) fn spawn_with_daemon(
+        tmux_name: String,
+        capture_wake: Option<LiveCaptureWake>,
+        lease: crate::tui::session_feed::NativeLease,
+        pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
+        input_receipt: Option<crate::session::LegacyToolObservation>,
+        watch_shell: bool,
+        daemon_live: Option<super::daemon_live::DaemonLiveHandle>,
+    ) -> Self {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
         let pane_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_pane_lost = std::sync::Arc::clone(&pane_lost);
+        let owner_lost_kind = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let thread_owner_lost_kind = std::sync::Arc::clone(&owner_lost_kind);
         let shell_took_over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_shell_took_over = std::sync::Arc::clone(&shell_took_over);
         let resize_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -652,6 +682,149 @@ impl LiveSendWorker {
                 watch.program_replaced(&session, receipt);
             }
             if !lease.is_valid() {
+                return;
+            }
+            // Route A: when the daemon live WS is active (or connecting) and this pane is
+            // unpinned, route claim/resize/input/paste/release directly over the shared Unix
+            // WS so TUI and Web never fight over `pipe-pane` and never fork `send-keys`.
+            let daemon_live = daemon_live.and_then(|h| {
+                if input_pane.is_some() {
+                    return None;
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                while !h.is_connected() && !h.is_failed() && lease.is_valid() {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                (h.is_connected() && lease.is_valid()).then_some(h)
+            });
+            if let Some(handle) = daemon_live {
+                // Claim immediately without resizing; the first Resize message sets geometry.
+                let mut claimed = handle.claim_and_resize(0, 0);
+                let mut last_pin_check = std::time::Instant::now();
+                loop {
+                    if !lease.is_valid() || handle.is_failed() {
+                        break;
+                    }
+                    if let Some(kind_opt) = handle.take_owner_lost() {
+                        let taker = match kind_opt {
+                            Some(crate::daemon::live::LiveOwnerKind::Web) => LiveTakeover::Web,
+                            Some(crate::daemon::live::LiveOwnerKind::Tui) => LiveTakeover::Tui,
+                            _ => LiveTakeover::Other,
+                        };
+                        *thread_owner_lost_kind
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(taker);
+                        thread_lock_lost.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(first) => {
+                            let mut batch = vec![first];
+                            while let Ok(msg) = rx.try_recv() {
+                                batch.push(msg);
+                            }
+                            if let Some(kind_opt) = handle.take_owner_lost() {
+                                let taker = match kind_opt {
+                                    Some(crate::daemon::live::LiveOwnerKind::Web) => {
+                                        LiveTakeover::Web
+                                    }
+                                    Some(crate::daemon::live::LiveOwnerKind::Tui) => {
+                                        LiveTakeover::Tui
+                                    }
+                                    _ => LiveTakeover::Other,
+                                };
+                                *thread_owner_lost_kind
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(taker);
+                                thread_lock_lost.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            let lock_lost = thread_lock_lost.load(Ordering::Relaxed);
+                            let actions = coalesce(batch);
+                            for action in actions {
+                                if !lease.is_valid() || handle.is_failed() {
+                                    break;
+                                }
+                                match action {
+                                    TmuxAction::Resize { cols, rows } => {
+                                        if lock_lost {
+                                            thread_resize_failed.store(true, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                        let ok = if !claimed {
+                                            claimed = handle.claim_and_resize(cols, rows);
+                                            claimed
+                                        } else {
+                                            handle.resize(cols, rows)
+                                        };
+                                        thread_resize_failed.store(!ok, Ordering::Relaxed);
+                                    }
+                                    TmuxAction::Paste(text) => {
+                                        // TUI Paste never auto-submits with Enter.
+                                        if !handle.send_paste(text.clone(), false) {
+                                            let action = TmuxAction::Paste(text);
+                                            let _ = dispatch_input(
+                                                &session,
+                                                &action,
+                                                observed.as_ref(),
+                                                None,
+                                                None,
+                                                || lease.is_valid(),
+                                            );
+                                        }
+                                    }
+                                    other => {
+                                        // Pass app_cursor = false: live_ws.rs:pane_input_bytes
+                                        // translates CSI arrows to SS3 using server-side DECCKM.
+                                        let bytes = encode_action_bytes(&other, false);
+                                        if !bytes.is_empty() && !handle.send_input(bytes) {
+                                            let _ = dispatch_input(
+                                                &session,
+                                                &other,
+                                                observed.as_ref(),
+                                                None,
+                                                None,
+                                                || lease.is_valid(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(wake) = &capture_wake {
+                                wake.wake_for_input();
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
+                        if shell_watch.as_mut().zip(observed.as_ref()).is_some_and(
+                            |(watch, receipt)| watch.program_replaced(&session, receipt),
+                        ) {
+                            thread_shell_took_over.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        last_pin_check = std::time::Instant::now();
+                    }
+                }
+                if let Some(kind_opt) = handle.take_owner_lost() {
+                    let taker = match kind_opt {
+                        Some(crate::daemon::live::LiveOwnerKind::Web) => LiveTakeover::Web,
+                        Some(crate::daemon::live::LiveOwnerKind::Tui) => LiveTakeover::Tui,
+                        _ => LiveTakeover::Other,
+                    };
+                    *thread_owner_lost_kind
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(taker);
+                    thread_lock_lost.store(true, Ordering::Relaxed);
+                }
+                if !thread_lock_lost.load(Ordering::Relaxed) && !handle.is_failed() {
+                    let _ = handle.release();
+                }
                 return;
             }
             // Entry is explicit user intent, so it forces the lock even over a live
@@ -866,6 +1039,7 @@ impl LiveSendWorker {
             input_receipt,
             lock_lost,
             pane_lost,
+            owner_lost_kind,
             shell_took_over,
             resize_failed,
         }
@@ -905,6 +1079,13 @@ impl LiveSendWorker {
         self.lock_lost.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub(super) fn owner_lost_kind(&self) -> Option<LiveTakeover> {
+        *self
+            .owner_lost_kind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Consume the sticky resize failure so paint can schedule a bounded
     /// retry for the same geometry.
     pub(super) fn take_resize_failed(&self) -> bool {
@@ -942,6 +1123,8 @@ impl LiveSendWorker {
 /// change wakeup ends the sleep as output lands) and doubles as the floor between
 /// published frames, so change-driven sampling can't outpace the 33ms frame pacing.
 const LIVE_CAPTURE_INTERVAL_FAST_MS: u64 = 25;
+const LIVE_CAPTURE_BURST_INTERVAL_MS: u64 = 33;
+const LIVE_CAPTURE_BURST_WINDOW_MS: u64 = 600;
 
 /// Milliseconds a just-changed frame must wait before publishing, given how long ago the
 /// previous frame published (`None` = never). Zero publishes now: the first change after a
@@ -990,7 +1173,7 @@ pub(super) fn sample_debounce_wait_ms(
 /// Capture cadence when the worker only keeps the home-list preview warm. Matches the
 /// render-driven throttle it replaces, so moving the fork off the render thread does not
 /// raise the idle fork rate.
-const LIVE_CAPTURE_INTERVAL_IDLE_MS: u64 = 250;
+const LIVE_CAPTURE_INTERVAL_IDLE_MS: u64 = 500;
 /// Maximum interval between authoritative snapshots while a live VT grid supplies preview
 /// frames, preserving the bounded self-heal for a grid whose cells diverge while cursor
 /// and geometry agree, without moving `capture-pane` back onto paint.
@@ -1041,7 +1224,7 @@ fn authoritative_refresh_is_quiet(chunk_timing: Option<(u64, u64)>) -> bool {
 /// killed and its session recreated under the same name) heals within this window instead
 /// of stranding on the capture fallback, while a permanently un-armable pane costs one
 /// cheap failed attempt per interval rather than one per tick.
-const VT_REARM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+const VT_REARM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// How long a selection must rest on a pane before the worker arms a channel: arming puts
 /// a real `pipe-pane` on the pane, so a selection moving through the list must not arm and
@@ -1165,13 +1348,28 @@ fn wait_for_capture_wake(
     pending_before_park
 }
 
+static BURST_CLOCK: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+fn burst_now_ms() -> u64 {
+    BURST_CLOCK.elapsed().as_millis() as u64
+}
+
 #[derive(Clone)]
 pub(in crate::tui) struct LiveCaptureWake {
     nudge: CaptureWake,
+    burst_until_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LiveCaptureWake {
     fn wake(&self) {
+        signal_capture_wake(&self.nudge);
+    }
+
+    pub(in crate::tui) fn wake_for_input(&self) {
+        let until = burst_now_ms().saturating_add(LIVE_CAPTURE_BURST_WINDOW_MS);
+        self.burst_until_ms
+            .fetch_max(until, std::sync::atomic::Ordering::Relaxed);
         signal_capture_wake(&self.nudge);
     }
 }
@@ -1205,6 +1403,7 @@ struct ClipboardFrame {
 #[derive(Default)]
 struct CaptureTarget {
     session: String,
+    session_id: Option<String>,
     pane: Option<std::sync::Arc<crate::daemon::AgentPaneIdentity>>,
     receipt: Option<std::sync::Arc<crate::session::LegacyToolObservation>>,
     generation: u64,
@@ -1275,6 +1474,9 @@ pub(in crate::tui) struct LiveCaptureWorker {
     /// once; without it, entering live-send mid-idle-sleep would lag the first fast
     /// capture by ~250ms.
     nudge: CaptureWake,
+    burst_until_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    daemon_endpoint: std::sync::Arc<std::sync::Mutex<Option<crate::daemon::DaemonEndpoint>>>,
+    daemon_live: std::sync::Arc<std::sync::Mutex<Option<super::daemon_live::DaemonLiveHandle>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Newest OSC 52 clipboard write from the displayed pane. A VT grid extracts it from
     /// the live byte stream; terminal capture uses a separate raw observer, so rendered
@@ -1319,7 +1521,7 @@ impl Drop for LiveCaptureWorker {
 }
 /// Refresh cadence for `LiveCaptureWorker` pane-count and zoom observations.
 /// The tmux fallback probes `window_panes` in the same fork as capture.
-const PANE_COUNT_PROBE_MS: u64 = 1_000;
+const PANE_COUNT_PROBE_MS: u64 = 5_000;
 
 /// Use the composite preview only for an unzoomed split window.
 /// Missing or malformed observations retain the single-pane transport.
@@ -1549,6 +1751,11 @@ impl LiveCaptureWorker {
         let live = Arc::new(AtomicBool::new(false));
         let forward_empty = Arc::new(AtomicBool::new(false));
         let nudge: CaptureWake = Arc::new((Mutex::new(0), Condvar::new()));
+        let burst_until_ms = Arc::new(AtomicU64::new(0));
+        let daemon_endpoint: Arc<Mutex<Option<crate::daemon::DaemonEndpoint>>> =
+            Arc::new(Mutex::new(None));
+        let daemon_live: Arc<Mutex<Option<super::daemon_live::DaemonLiveHandle>>> =
+            Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let clipboard: Arc<Mutex<Option<ClipboardFrame>>> = Arc::new(Mutex::new(None));
         // Spawned enabled; the render reconcile pushes the real `[tmux] vt_live` value
@@ -1567,6 +1774,10 @@ impl LiveCaptureWorker {
         let live_cell = live.clone();
         let forward_empty_cell = forward_empty.clone();
         let nudge_thread = nudge.clone();
+        let burst_until_thread = burst_until_ms.clone();
+        let daemon_endpoint_thread = daemon_endpoint.clone();
+        let daemon_live_thread = daemon_live.clone();
+        let wake_thread = wake.clone();
         let stop_flag = stop.clone();
         let clipboard_cell = clipboard.clone();
         #[cfg(unix)]
@@ -1646,6 +1857,8 @@ impl LiveCaptureWorker {
                 std::time::Instant,
                 crate::tmux::composite::WindowLayout,
             )> = None;
+            let mut active_daemon_stream: Option<super::daemon_live::DaemonLiveHandle> = None;
+            let mut daemon_retry_after: Option<std::time::Instant> = None;
             while !stop_flag.load(Ordering::Relaxed) {
                 cycles_cell.fetch_add(1, Ordering::Relaxed);
                 let lines = lines_cell.load(Ordering::Relaxed);
@@ -1709,6 +1922,144 @@ impl LiveCaptureWorker {
                     pane_count = 1;
                     last_pane_probe = None;
                     composite_layout = None;
+                    if let Some(old) = active_daemon_stream.take() {
+                        old.stop();
+                    }
+                    *daemon_live_thread
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    daemon_retry_after = None;
+                }
+                // Route A: prefer the daemon's shared live-ws stream so TUI never
+                // arms a competing local `pipe-pane` when connected to `aoe-serve`.
+                let want_daemon_stream = !pinned
+                    && !scripted_capture
+                    && lines > 0
+                    && !name.is_empty()
+                    && !super::daemon_live::e2e_gate_active()
+                    && vt_enabled_cell.load(Ordering::Relaxed)
+                    && vt_authorized
+                    && target.session_id.is_some();
+                if !want_daemon_stream {
+                    if let Some(old) = active_daemon_stream.take() {
+                        old.stop();
+                    }
+                    *daemon_live_thread
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                } else if let Some(ref handle) = active_daemon_stream {
+                    if handle.is_failed() {
+                        active_daemon_stream = None;
+                        *daemon_live_thread
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                        daemon_retry_after =
+                            Some(std::time::Instant::now() + super::daemon_live::RECONNECT_BACKOFF);
+                    } else {
+                        handle.set_window(lines);
+                        handle.set_cadence(live_cell.load(Ordering::Relaxed));
+                    }
+                }
+                if want_daemon_stream
+                    && active_daemon_stream.is_none()
+                    && daemon_retry_after.is_none_or(|t| std::time::Instant::now() >= t)
+                {
+                    let endpoint = daemon_endpoint_thread
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let (Some(endpoint), Some(session_id)) =
+                        (endpoint, target.session_id.clone())
+                    {
+                        // Tear down any local pipe before handing ownership to the daemon.
+                        #[cfg(unix)]
+                        {
+                            shutdown_vt_source(&mut vt_source, &command_deadline);
+                            vt_source_lease = None;
+                            shutdown_osc52_source(&mut osc52_source, &command_deadline);
+                            osc52_seen = 0;
+                        }
+                        let slot_cb = slot.clone();
+                        let clip_cb = clipboard_cell.clone();
+                        let wake_cb = wake_thread.clone();
+                        let target_check = target_cell.clone();
+                        let target_expect = target.clone();
+                        let target_key = target.key().to_owned();
+                        let handle = super::daemon_live::spawn_daemon_live(
+                            endpoint,
+                            session_id,
+                            lines,
+                            live_cell.load(Ordering::Relaxed),
+                            super::daemon_live::StreamSink {
+                                on_frame: Box::new(move |content, cursor, budget| {
+                                    if !Arc::ptr_eq(
+                                        &lock_capture_target(&target_check),
+                                        &target_expect,
+                                    ) {
+                                        return;
+                                    }
+                                    if let Ok(mut guard) = slot_cb.lock() {
+                                        *guard = Some(CaptureFrame {
+                                            generation: generation_now,
+                                            target: target_key.clone(),
+                                            budget,
+                                            content,
+                                            cursor,
+                                            input_receipt: target_expect.receipt.clone(),
+                                        });
+                                    }
+                                    wake_cb.notify_one();
+                                }),
+                                on_clipboard: {
+                                    let target_check = target_cell.clone();
+                                    let target_expect = target.clone();
+                                    let target_key = target.key().to_owned();
+                                    let wake_cb = wake_thread.clone();
+                                    Box::new(move |text| {
+                                        if !Arc::ptr_eq(
+                                            &lock_capture_target(&target_check),
+                                            &target_expect,
+                                        ) {
+                                            return;
+                                        }
+                                        if let Ok(mut guard) = clip_cb.lock() {
+                                            *guard = Some(ClipboardFrame {
+                                                generation: generation_now,
+                                                target: target_key.clone(),
+                                                text,
+                                            });
+                                        }
+                                        wake_cb.notify_one();
+                                    })
+                                },
+                                is_current: {
+                                    let target_check = target_cell.clone();
+                                    let target_expect = target.clone();
+                                    let stop_check = stop_flag.clone();
+                                    Box::new(move || {
+                                        !stop_check.load(Ordering::Relaxed)
+                                            && Arc::ptr_eq(
+                                                &lock_capture_target(&target_check),
+                                                &target_expect,
+                                            )
+                                    })
+                                },
+                            },
+                        );
+                        *daemon_live_thread
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(handle.clone());
+                        active_daemon_stream = Some(handle);
+                    }
+                }
+                if active_daemon_stream.is_some() {
+                    let _ = wait_for_capture_wake(
+                        &nudge_thread,
+                        &mut observed_wake,
+                        std::time::Duration::from_millis(250),
+                    );
+                    continue;
                 }
                 // Adopt finished arms before the enable checks below so a
                 // setting toggled off meanwhile tears the channel down at once.
@@ -2235,8 +2586,13 @@ impl LiveCaptureWorker {
                 let vt_active = vt_source.as_ref().is_some_and(|v| v.is_alive());
                 #[cfg(not(unix))]
                 let vt_active = false;
+                let burst_active = burst_now_ms() < burst_until_thread.load(Ordering::Relaxed);
                 let ms = if vt_active {
                     LIVE_CAPTURE_INTERVAL_FAST_MS
+                } else if burst_active {
+                    interval_cell
+                        .load(Ordering::Relaxed)
+                        .min(LIVE_CAPTURE_BURST_INTERVAL_MS)
                 } else {
                     interval_cell.load(Ordering::Relaxed)
                 };
@@ -2271,6 +2627,12 @@ impl LiveCaptureWorker {
                     std::time::Duration::from_millis(ms),
                 );
             }
+            if let Some(old) = active_daemon_stream.take() {
+                old.stop();
+            }
+            *daemon_live_thread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             #[cfg(unix)]
             {
                 let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -2289,6 +2651,9 @@ impl LiveCaptureWorker {
             live,
             forward_empty,
             nudge,
+            burst_until_ms,
+            daemon_endpoint,
+            daemon_live,
             stop,
             clipboard,
             vt_enabled,
@@ -2350,7 +2715,51 @@ impl LiveCaptureWorker {
     pub(in crate::tui) fn waker(&self) -> LiveCaptureWake {
         LiveCaptureWake {
             nudge: self.nudge.clone(),
+            burst_until_ms: self.burst_until_ms.clone(),
         }
+    }
+
+    pub(in crate::tui) fn set_daemon_endpoint(
+        &self,
+        endpoint: Option<crate::daemon::DaemonEndpoint>,
+    ) {
+        let mut guard = self
+            .daemon_endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = guard.is_some() != endpoint.is_some();
+        *guard = endpoint;
+        drop(guard);
+        if changed {
+            self.nudge();
+        }
+    }
+
+    pub(super) fn daemon_live_handle(&self) -> Option<super::daemon_live::DaemonLiveHandle> {
+        self.daemon_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .filter(|h| !h.is_failed())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_daemon_live_for_test(
+        &self,
+        handle: Option<super::daemon_live::DaemonLiveHandle>,
+    ) {
+        *self
+            .daemon_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
+    }
+
+    /// Forward passive mouse/wheel bytes through the daemon's shared pipe-pane
+    /// without stealing `size_owner` or forking `tmux send-keys`.
+    pub(in crate::tui) fn send_passive_input_if_daemon(&self, bytes: Vec<u8>) -> bool {
+        self.daemon_live_handle()
+            .filter(|h| h.is_connected())
+            .is_some_and(|h| h.send_passive_input(bytes))
     }
 
     /// Choose whether empty captures clear the preview (terminal / container panes) or
@@ -2387,16 +2796,18 @@ impl LiveCaptureWorker {
         session: &str,
         pane: Option<&std::sync::Arc<crate::daemon::AgentPaneIdentity>>,
     ) -> bool {
-        self.set_bound_target(session, pane, None)
+        self.set_target_with_session(session, None, pane, None)
     }
 
-    pub(in crate::tui) fn set_bound_target(
+    pub(in crate::tui) fn set_target_with_session(
         &mut self,
         session: &str,
+        session_id: Option<&str>,
         pane: Option<&std::sync::Arc<crate::daemon::AgentPaneIdentity>>,
         receipt: Option<&std::sync::Arc<crate::session::LegacyToolObservation>>,
     ) -> bool {
         if self.target.session == session
+            && self.target.session_id.as_deref() == session_id
             && self.target.pane.as_ref() == pane
             && self.target.receipt.as_ref() == receipt
         {
@@ -2404,6 +2815,7 @@ impl LiveCaptureWorker {
         }
         self.target = std::sync::Arc::new(CaptureTarget {
             session: session.to_owned(),
+            session_id: session_id.map(str::to_owned),
             pane: pane.cloned(),
             receipt: receipt.cloned(),
             generation: self.target.generation.wrapping_add(1),
@@ -2443,8 +2855,18 @@ impl LiveCaptureWorker {
     /// Publish the line count the worker should capture: one atomic store per render, so
     /// resizes and history scroll reach the worker promptly.
     pub(in crate::tui) fn set_capture_lines(&self, lines: usize) {
-        self.capture_lines
-            .store(lines, std::sync::atomic::Ordering::Relaxed);
+        let prev = self
+            .capture_lines
+            .swap(lines, std::sync::atomic::Ordering::Relaxed);
+        if prev != lines {
+            let until = burst_now_ms().saturating_add(LIVE_CAPTURE_BURST_WINDOW_MS);
+            self.burst_until_ms
+                .fetch_max(until, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.daemon_live_handle() {
+                handle.set_window(lines);
+            }
+            self.nudge();
+        }
     }
 
     /// Put a frame a consumer rejected back into the mailbox so it survives until one can
@@ -2914,11 +3336,35 @@ impl Drop for OneshotSlot {
 
 /// Forward passive-preview input off the UI thread under its native lease.
 /// Bound concurrent forks so excess input cannot pile up threads.
+/// Encode a passive `TmuxKey` to raw bytes for daemon `passive_input` forwarding.
+/// Uses `app_cursor = false` because `live_ws.rs:pane_input_bytes` translates CSI
+/// cursor keys to SS3 using the server's authoritative DECCKM mode.
+#[cfg(unix)]
+pub(super) fn encode_passive_key_bytes(key: &TmuxKey) -> Vec<u8> {
+    let action = match key {
+        TmuxKey::Literal(s) => TmuxAction::Literal(s.clone()),
+        TmuxKey::Named(name) => TmuxAction::Named(name.clone()),
+        TmuxKey::NamedRepeat { name, count } => TmuxAction::NamedRepeat {
+            name: name.clone(),
+            count: *count,
+        },
+        TmuxKey::HexBytes(bytes) => TmuxAction::HexBytes(bytes.clone()),
+        TmuxKey::Paste(_) => return Vec::new(),
+    };
+    encode_action_bytes(&action, false)
+}
+
+#[cfg(not(unix))]
+pub(super) fn encode_passive_key_bytes(_key: &TmuxKey) -> Vec<u8> {
+    Vec::new()
+}
+
 pub(super) fn send_key_oneshot(
     tmux_name: &str,
     receipt: std::sync::Arc<crate::session::LegacyToolObservation>,
     key: TmuxKey,
     lease: crate::tui::session_feed::NativeInputLease,
+    capture_wake: Option<LiveCaptureWake>,
 ) -> bool {
     use std::sync::atomic::Ordering;
     if !lease.is_valid() {
@@ -2950,6 +3396,8 @@ pub(super) fn send_key_oneshot(
             });
             if let Err(err) = sent {
                 warn_input_failure(&action, &err, "passive-preview input failed; notch dropped");
+            } else if let Some(wake) = capture_wake {
+                wake.wake_for_input();
             }
         });
     if spawned.is_err() {
@@ -3813,6 +4261,7 @@ mod tests {
                 receipt.clone(),
                 TmuxKey::Literal(text.to_owned()),
                 crate::tui::session_feed::NativeInputLease::valid_for_test(),
+                None,
             ));
             wait_until(
                 "passive dispatch completed",
@@ -4007,6 +4456,7 @@ mod tests {
             name.to_string(),
             Some(LiveCaptureWake {
                 nudge: wake.clone(),
+                burst_until_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             }),
             crate::tui::session_feed::NativeLease::valid_for_test(),
             Some(crate::tmux::test_helpers::observe_test_agent(name, &pinned)),
@@ -4388,5 +4838,81 @@ mod tests {
             ResizeDispatchResult::None,
             "already queued native work must not reach resize dispatch after revocation"
         );
+    }
+
+    #[test]
+    fn set_capture_lines_and_wake_for_input_trigger_fast_publish_under_100ms() {
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_cb = counter.clone();
+        let (mut worker, done_rx) =
+            LiveCaptureWorker::spawn_with_capture_for_test(wake, move || {
+                let n = counter_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (Some(format!("frame-{n}")), None)
+            });
+        worker.set_capture_lines(40);
+        worker.set_target("aoe_test_nudge", None);
+        let first_deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let first = loop {
+            let rem = first_deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("first cycle must publish 40 within 250ms");
+            let frame = done_rx.recv_timeout(rem).expect("first cycle");
+            if frame.1 == 40 {
+                break frame;
+            }
+        };
+        assert_eq!(first.1, 40);
+
+        let t0 = std::time::Instant::now();
+        worker.set_capture_lines(120);
+        let deadline = t0 + std::time::Duration::from_millis(100);
+        let bumped = loop {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("set_capture_lines must wake worker and publish 120 within 100ms");
+            let frame = done_rx
+                .recv_timeout(rem)
+                .expect("set_capture_lines must wake worker immediately");
+            if frame.1 == 120 {
+                break frame;
+            }
+        };
+        assert_eq!(bumped.1, 120);
+
+        // Drain any stale queued frames so the wake latency check observes a fresh publish.
+        while done_rx.try_recv().is_ok() {}
+        let t1 = std::time::Instant::now();
+        worker.waker().wake_for_input();
+        let woken = done_rx
+            .recv_timeout(std::time::Duration::from_millis(120))
+            .expect("wake_for_input must wake worker immediately");
+        assert_eq!(woken.1, 120);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(100),
+            "wake_for_input latency too slow: {:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[test]
+    fn encode_passive_key_bytes_encodes_sgr_wheel_and_page_keys_with_normal_cursor() {
+        let sgr = b"\x1b[<64;10;20M".to_vec();
+        assert_eq!(
+            encode_passive_key_bytes(&TmuxKey::HexBytes(sgr.clone())),
+            sgr
+        );
+        assert_eq!(
+            encode_passive_key_bytes(&TmuxKey::Named("Up".into())),
+            b"\x1b[A".to_vec()
+        );
+        assert_eq!(
+            encode_passive_key_bytes(&TmuxKey::NamedRepeat {
+                name: "PageUp".into(),
+                count: 3,
+            }),
+            b"\x1b[5~\x1b[5~\x1b[5~".to_vec()
+        );
+        assert!(encode_passive_key_bytes(&TmuxKey::Paste("abc".into())).is_empty());
     }
 }

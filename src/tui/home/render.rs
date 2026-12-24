@@ -2978,6 +2978,7 @@ impl HomeView {
         }
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_native_input_lease(self.session_feed.native_input_lease());
+            worker.set_daemon_endpoint(self.session_feed.daemon_endpoint());
         }
         let pinned = self
             .live_send_worker
@@ -2989,8 +2990,18 @@ impl HomeView {
             .as_ref()
             .and_then(live_send::LiveSendWorker::input_receipt)
             .filter(|_| live && pinned.is_none());
+        let daemon_session_id = if matches!(self.view_mode, ViewMode::Structured) {
+            self.selected_session.clone()
+        } else {
+            None
+        };
         let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
-            worker.set_bound_target(desired.as_deref().unwrap_or_default(), pinned, receipt)
+            worker.set_target_with_session(
+                desired.as_deref().unwrap_or_default(),
+                daemon_session_id.as_deref(),
+                pinned,
+                receipt,
+            )
         });
         if retargeted || self.preview_capture_target != desired {
             let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {

@@ -920,6 +920,11 @@ pub async fn delete_session(
             "Resolved cleanup policy cannot be combined with explicit cleanup flags",
         );
     }
+    if let Some(row) = crate::server::api::find_instance(&state, &id).await {
+        state
+            .vt_hub
+            .evict(&crate::tmux::Session::resolve_name(&row.id, &row.title));
+    }
     let join = tokio::spawn(async move {
         let namespace = state
             .runtime
@@ -1668,6 +1673,16 @@ pub async fn delete_workspace(
         }
     }
     let plan = order_workspace_deletion(&session_ids, &body);
+    {
+        let rows = state.instances.read().await;
+        for sid in &session_ids {
+            if let Some(row) = rows.iter().find(|r| &r.id == sid) {
+                state
+                    .vt_hub
+                    .evict(&crate::tmux::Session::resolve_name(&row.id, &row.title));
+            }
+        }
+    }
     let join = tokio::spawn(async move {
         let owner = owner_id.clone();
         let (deleted, kept, failed, messages, dirty) =

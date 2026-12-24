@@ -2506,6 +2506,9 @@ async fn stop_session_request(
                 return lifecycle_rejection(&state, &error).expect("known Terminal stop refusal");
             }
         }
+        state
+            .vt_hub
+            .evict(&crate::tmux::Session::resolve_name(&row.id, &row.title));
         let view = if row.is_structured() {
             "structured"
         } else {
@@ -2911,6 +2914,9 @@ pub async fn restart_session(
         return explicit_restart(state, id, body, None).await;
     }
     if let Some(row) = crate::server::api::find_instance(&state, &id).await {
+        state
+            .vt_hub
+            .evict(&crate::tmux::Session::resolve_name(&row.id, &row.title));
         let PoolSession { choice, running } = pool_choice(&row, &body).await;
         // A move within the pool keeps the conversation or does not happen; with no
         // conversation there is nothing to keep, so the move cannot be refused for it.

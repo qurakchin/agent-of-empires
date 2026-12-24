@@ -288,7 +288,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     // soft keyboard opens.
     if (document.activeElement === takeControlRef.current) {
       const origin = escapeOriginRef.current?.isConnected ? escapeOriginRef.current : null;
-      (origin ?? (coarse ? null : inputRef.current))?.focus();
+      (origin ?? (coarse ? null : inputRef.current))?.focus({ preventScroll: true });
     }
     escapeOriginRef.current = null;
     setClaiming(true);
@@ -422,7 +422,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
-    if (refocusTerminal && !policyRef.current.readOnly) inputRef.current?.focus();
+    if (refocusTerminal && !policyRef.current.readOnly) inputRef.current?.focus({ preventScroll: true });
     setComposeOpen(false);
   }, []);
 
@@ -463,7 +463,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (policyRef.current.readOnly) return false;
     const ta = inputRef.current;
     if (ta) {
-      ta.focus();
+      ta.focus({ preventScroll: true });
       return true;
     }
     return false;

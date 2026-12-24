@@ -208,6 +208,90 @@ fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Content-hash stamp for suppressing self-write echoes in `disk_watch` (#5790).
+/// Keyed by canonical path -> `(content_hash, byte_len, written_at)`.
+const SELF_WRITE_ECHO_TTL: Duration = Duration::from_secs(1);
+
+fn self_write_stamps() -> &'static Mutex<HashMap<PathBuf, (u64, u64, Instant)>> {
+    static STAMPS: OnceLock<Mutex<HashMap<PathBuf, (u64, u64, Instant)>>> = OnceLock::new();
+    STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn content_hash_u64(bytes: &[u8]) -> u64 {
+    // Stable FNV-1a 64-bit hash (zero extra crate dependencies).
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn is_watched_session_or_group_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("sessions.json" | "groups.json")
+    )
+}
+
+fn record_self_write_if_watched(path: &Path, content: &[u8]) {
+    if !is_watched_session_or_group_file(path) {
+        return;
+    }
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut map = self_write_stamps()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, (_, _, at)| at.elapsed() <= SELF_WRITE_ECHO_TTL);
+    map.insert(
+        key,
+        (
+            content_hash_u64(content),
+            content.len() as u64,
+            Instant::now(),
+        ),
+    );
+}
+
+/// Check whether a `disk_watch` event for `path` is purely an echo of this
+/// process's own recent atomic write. Verifies BOTH byte length and content hash
+/// against the live file on disk within `SELF_WRITE_ECHO_TTL` (1s), so any
+/// external concurrent write (even same second and same byte length) still
+/// triggers a full reload.
+pub fn should_suppress_disk_watch_echo(path: &Path) -> bool {
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let now = Instant::now();
+    let expected = {
+        let mut map = self_write_stamps()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, (_, _, at)| now.saturating_duration_since(*at) <= SELF_WRITE_ECHO_TTL);
+        let Some(&(expected_hash, expected_len, written_at)) = map.get(&key) else {
+            return false;
+        };
+        if now.saturating_duration_since(written_at) > SELF_WRITE_ECHO_TTL {
+            return false;
+        }
+        (expected_hash, expected_len)
+    };
+    let Ok(bytes) = fs::read(&key) else {
+        return false;
+    };
+    let matched = bytes.len() as u64 == expected.1 && content_hash_u64(&bytes) == expected.0;
+    if matched {
+        let mut map = self_write_stamps()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map
+            .get(&key)
+            .is_some_and(|&(h, l, _)| h == expected.0 && l == expected.1)
+        {
+            map.remove(&key);
+        }
+    }
+    matched
+}
+
 /// Replace `root`/`rel` with `content`, creating `rel`'s directories, without
 /// ever traversing a symlink below `root`.
 ///
@@ -1401,6 +1485,10 @@ pub struct Storage {
     save_lock: Arc<Mutex<()>>,
     /// Dispatch successful in-process writes to file-watch subscribers.
     file_watch: Arc<FileWatchService>,
+    /// When true, record content-hash stamps on commits instead of firing
+    /// `notify_local_change`, allowing `disk_watch` to suppress pure self-write
+    /// echoes from periodic daemon flushes that already updated `state.instances`.
+    suppress_self_watch_echo: bool,
 }
 
 pub type SessionMutation<'a> = dyn FnMut(&mut Vec<Instance>, &mut Vec<Group>) -> Result<()> + 'a;
@@ -2050,6 +2138,7 @@ impl Storage {
             sessions_path,
             save_lock,
             file_watch,
+            suppress_self_watch_echo: false,
         })
     }
 
@@ -2066,6 +2155,7 @@ impl Storage {
             sessions_path,
             save_lock: save_lock_for(profile),
             file_watch: FileWatchService::noop(),
+            suppress_self_watch_echo: false,
         }
     }
 
@@ -2124,7 +2214,14 @@ impl Storage {
             sessions_path,
             save_lock,
             file_watch,
+            suppress_self_watch_echo: false,
         })
+    }
+
+    /// Suppress `disk_watch` echoes for writes made through this handle when the
+    /// caller already updates `state.instances` directly from the returned snapshot.
+    pub fn set_suppress_self_watch_echo(&mut self, suppress: bool) {
+        self.suppress_self_watch_echo = suppress;
     }
 
     /// [`Storage::open`] without file-watch subscriptions.
@@ -2980,7 +3077,11 @@ impl Storage {
                 }
                 None => atomic_write(&path, &buf)?,
             }
-            self.file_watch.notify_local_change(&path);
+            if self.suppress_self_watch_echo {
+                record_self_write_if_watched(&path, &buf);
+            } else {
+                self.file_watch.notify_local_change(&path);
+            }
             Ok(())
         };
 
@@ -3012,7 +3113,11 @@ impl Storage {
             if let Some(files) = self.profile_files(policy) {
                 files.sessions.sync_parent()?;
             }
-            self.file_watch.notify_local_change(&self.sessions_path);
+            if self.suppress_self_watch_echo {
+                record_self_write_if_watched(&self.sessions_path, &instances_buf);
+            } else {
+                self.file_watch.notify_local_change(&self.sessions_path);
+            }
         }
         if staged != groups {
             if let Err(error) = write_groups(&groups) {
@@ -7264,5 +7369,27 @@ mod tests {
                     .count()
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn self_write_echo_suppresses_matching_content_and_passes_external_same_len_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let original = br#"[{"id":"aaa"}]"#;
+        atomic_write(&path, original).unwrap();
+        // Plain atomic_write (e.g. external process or non-opted-in caller) is NOT suppressed.
+        assert!(!should_suppress_disk_watch_echo(&path));
+
+        // Recording a self-write suppresses matching content once and consumes the stamp.
+        record_self_write_if_watched(&path, original);
+        assert!(should_suppress_disk_watch_echo(&path));
+        assert!(!should_suppress_disk_watch_echo(&path));
+
+        // Same byte length, different content (external write in same millisecond) MUST NOT suppress.
+        record_self_write_if_watched(&path, original);
+        let external = br#"[{"id":"bbb"}]"#;
+        assert_eq!(original.len(), external.len());
+        fs::write(&path, external).unwrap();
+        assert!(!should_suppress_disk_watch_echo(&path));
     }
 }

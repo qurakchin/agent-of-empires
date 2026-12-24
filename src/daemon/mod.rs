@@ -12,7 +12,7 @@ pub mod serve_files;
 pub mod serve_launch;
 pub mod serve_lock;
 pub mod status;
-pub(crate) mod websocket;
+pub mod websocket;
 
 pub use host_transport::{local_unix_client, local_unix_endpoint};
 pub use runtime::{CreationPhase, CreationProgress, RuntimeFrame, SandboxProgress};
