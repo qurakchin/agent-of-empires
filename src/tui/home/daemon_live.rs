@@ -70,6 +70,7 @@ pub(super) struct StreamSink {
 /// Cloneable handle to an active or connecting daemon live stream.
 #[derive(Clone)]
 pub(super) struct DaemonLiveHandle {
+    session_id: Arc<str>,
     cmd_tx: mpsc::UnboundedSender<DaemonLiveCmd>,
     connected: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -86,12 +87,54 @@ pub(super) struct DaemonLiveHandle {
 }
 
 impl DaemonLiveHandle {
+    pub(super) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub(super) fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed) && !self.failed.load(Ordering::Relaxed)
     }
 
     pub(super) fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn same_stream(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.connected, &other.connected)
+    }
+
+    #[cfg(test)]
+    pub(super) fn mock_connected_for_test() -> (Self, impl FnMut() -> Vec<String> + Send + 'static)
+    {
+        Self::mock_connected_for_session_for_test("mock-session")
+    }
+
+    #[cfg(test)]
+    pub(super) fn mock_connected_for_session_for_test(
+        session_id: &str,
+    ) -> (Self, impl FnMut() -> Vec<String> + Send + 'static) {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let handle = Self {
+            session_id: Arc::from(session_id),
+            cmd_tx,
+            connected: Arc::new(AtomicBool::new(true)),
+            failed: Arc::new(AtomicBool::new(false)),
+            is_owner: Arc::new(AtomicBool::new(false)),
+            transport_grid: Arc::new(AtomicBool::new(false)),
+            owner_lost: Arc::new(Mutex::new(None)),
+            last_seq: Arc::new(AtomicU64::new(0)),
+            last_cursor: Arc::new(Mutex::new(None)),
+            releasing: Arc::new(AtomicBool::new(false)),
+            stop_token: CancellationToken::new(),
+        };
+        let drain = move || {
+            let mut out = Vec::new();
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                out.push(format!("{cmd:?}"));
+            }
+            out
+        };
+        (handle, drain)
     }
 
     #[cfg(test)]
@@ -188,7 +231,7 @@ impl DaemonLiveHandle {
             .is_ok()
     }
 
-    /// Forward passive wheel/hover/click bytes without stealing `size_owner`.
+    /// Forward passive wheel/hover/click/PageUp/PageDown bytes without stealing `size_owner`.
     pub(super) fn send_passive_input(&self, bytes: Vec<u8>) -> bool {
         if !self.is_connected() || bytes.is_empty() {
             return false;
@@ -244,6 +287,7 @@ fn spawn_daemon_live_with_read_timeout(
     let stop_token = CancellationToken::new();
 
     let handle = DaemonLiveHandle {
+        session_id: Arc::from(session_id.as_str()),
         cmd_tx,
         connected: connected.clone(),
         failed: failed.clone(),
@@ -1363,6 +1407,68 @@ mod tests {
             handle.is_failed(),
             "handle must be marked failed after read timeout"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ping_resets_read_timeout_and_keeps_stream_connected() {
+        use axum::extract::ws::{Message, WebSocketUpgrade};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let router = axum::Router::new().route(
+            "/sessions/s-ping/live-ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let done_tx = done_tx.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        // Send pings faster than the 150ms read timeout across 360ms (>2x timeout).
+                        for i in 0..6u8 {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            if socket.send(Message::Ping(vec![i].into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        if let Some(tx) = done_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let _keep = socket;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    })
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let endpoint =
+            DaemonEndpoint::new(format!("http://{addr}"), None, crate::daemon::Source::Env);
+        let handle = spawn_daemon_live_with_read_timeout(
+            endpoint,
+            "s-ping".into(),
+            60,
+            true,
+            StreamSink {
+                on_frame: Box::new(|_, _, _| {}),
+                on_clipboard: Box::new(|_| {}),
+                is_current: Box::new(|| true),
+                on_exit: None,
+            },
+            Duration::from_millis(150),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("server must finish sending pings across >2x read timeout")
+            .expect("done_tx dropped");
+        assert!(
+            handle.is_connected(),
+            "WsMessage::Ping must reset read timeout and keep stream connected"
+        );
+        assert!(!handle.is_failed());
+        handle.stop();
         server.abort();
     }
 }

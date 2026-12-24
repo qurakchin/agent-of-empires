@@ -233,10 +233,9 @@ fn live_mode_keys_exit_on_chord_or_drift() {
 
 #[test]
 #[serial]
-fn drift_check_auto_exits_when_session_renamed() {
-    // A rename that carried the tmux session with it leaves the worker holding a name tmux
-    // no longer has, so the next keystroke auto-exits. Force the cache to the post-rename
-    // state so the id-anchored resolution has nothing stale to adopt.
+fn drift_check_retargets_in_place_when_session_renamed() {
+    // A rename that carried the tmux session with it should retarget live mode in place
+    // rather than silently kicking the user back to HomeView.
     let mut env = create_test_env_with_sessions(1);
     let _native_driver = env.view.session_feed.terminal_driver_for_test();
     let id = install_live_for_first_session(&mut env);
@@ -248,10 +247,156 @@ fn drift_check_auto_exits_when_session_renamed() {
     let guard = crate::tmux::SessionCacheGuard::capture();
     guard.force_present(&[renamed.as_str()]);
 
+    let action = env
+        .view
+        .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
+    assert!(action.is_none());
+    let live = env
+        .view
+        .live_send
+        .as_ref()
+        .expect("rename keeps live mode active");
+    assert_eq!(live.title, "renamed-after-entry");
+    assert_eq!(live.tmux_name, renamed);
+    assert!(
+        env.view.info_dialog.is_none(),
+        "rename must not pop an InfoDialog"
+    );
+}
+
+#[test]
+#[serial]
+fn drift_check_exits_with_dialog_when_renamed_tmux_session_missing() {
+    // If a rename resolves to a tmux session that does not exist, live mode must still
+    // exit and show an InfoDialog rather than typing into the void.
+    let mut env = create_test_env_with_sessions(1);
+    let _native_driver = env.view.session_feed.terminal_driver_for_test();
+    let id = install_live_for_first_session(&mut env);
+    env.view.mutate_instance(&id, |inst| {
+        inst.title = "renamed-to-missing".to_string();
+    });
+    let guard = crate::tmux::SessionCacheGuard::capture();
+    guard.force_present(&[]);
+
     env.view
         .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
     assert!(env.view.live_send.is_none());
-    assert!(env.view.info_dialog.is_some());
+    assert!(
+        env.view.info_dialog.is_some(),
+        "rename to a missing tmux session must exit with an InfoDialog"
+    );
+}
+
+#[test]
+#[serial]
+fn poll_live_send_takeover_recovers_after_rename_without_fake_takeover() {
+    if crate::tmux::tmux_command().arg("-V").output().is_err() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut env = create_test_env_with_sessions(1);
+    let _native_driver = env.view.session_feed.terminal_driver_for_test();
+    let id = install_live_for_first_session(&mut env);
+    let old_tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
+    struct KillOnDrop(String);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = crate::tmux::tmux_command()
+                .args(["kill-session", "-t", &self.0])
+                .output();
+        }
+    }
+    let _old_cleanup = KillOnDrop(old_tmux_name.clone());
+    let old_session = crate::tmux::Session::from_name(&old_tmux_name);
+    let created = crate::tmux::tmux_command()
+        .args([
+            "new-session",
+            "-d",
+            "-s",
+            &old_tmux_name,
+            "-x",
+            "40",
+            "-y",
+            "10",
+            "exec sleep 30",
+        ])
+        .output()
+        .expect("create old tmux session");
+    assert!(created.status.success());
+    assert!(old_session.claim_size_owner("live-web-1", crate::tmux::SIZE_OWNER_TTL));
+
+    let (h1, mut drain1) =
+        crate::tui::home::daemon_live::DaemonLiveHandle::mock_connected_for_test();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(h1.clone())));
+    env.view.live_send_worker = Some(
+        crate::tui::home::live_send::LiveSendWorker::spawn_with_daemon(
+            old_tmux_name,
+            None,
+            crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
+            None,
+            false,
+            Some(h1.clone()),
+            Some(slot),
+        ),
+    );
+    let mut h1_cmds = Vec::new();
+    let claim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < claim_deadline {
+        h1_cmds.extend(drain1());
+        if h1_cmds.iter().any(|c| c.contains("ClaimAndResize")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        h1_cmds.iter().any(|c| c.contains("ClaimAndResize")),
+        "worker must enter Route A and claim before h1 stops"
+    );
+
+    // Rename row to a live session whose lock is vacant, while the old worker loses its lock.
+    env.view.mutate_instance(&id, |inst| {
+        inst.title = "renamed-on-takeover".to_string();
+    });
+    let inst = env.view.get_instance(&id).unwrap().clone();
+    let renamed = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+    let guard = crate::tmux::SessionCacheGuard::capture();
+    guard.force_present(&[renamed.as_str()]);
+    h1.stop();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while std::time::Instant::now() < deadline
+        && !env
+            .view
+            .live_send_worker
+            .as_ref()
+            .is_some_and(|w| w.lock_lost())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        env.view
+            .live_send_worker
+            .as_ref()
+            .is_some_and(|w| w.lock_lost()),
+        "old worker must observe lock_lost on the old tmux session"
+    );
+
+    assert!(env.view.poll_live_send_takeover());
+    let live = env
+        .view
+        .live_send
+        .as_ref()
+        .expect("rename during lock_lost must keep live mode active");
+    assert_eq!(live.title, "renamed-on-takeover");
+    assert_eq!(live.tmux_name, renamed);
+    assert!(
+        env.view.live_takeover.is_none(),
+        "rename must never fabricate a fake live_takeover banner"
+    );
+    assert!(
+        env.view.info_dialog.is_none(),
+        "rename recovery must not pop an InfoDialog"
+    );
 }
 
 /// A rename dialog opened on top of live-send (reachable via the right-click menu, which

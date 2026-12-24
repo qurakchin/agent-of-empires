@@ -197,10 +197,12 @@ pub enum LiveClientMessage {
     /// Release this client's size-owner lock without closing the live stream.
     #[serde(rename = "release")]
     Release,
-    /// Send passive mouse wheel/hover/click bytes (base64) through the daemon's
-    /// pipe-pane without claiming or stealing `size_owner`. Honored only for
-    /// trusted local non-read-only `client=tui` connections and restricted by
-    /// [`is_allowed_passive_input`].
+    /// Send passive navigation/mouse bytes (base64: PageUp/PageDown, X10 mouse,
+    /// SGR 1006 mouse) through the daemon's pipe-pane without claiming or stealing
+    /// `size_owner`. Honored only for trusted local non-read-only `client=tui`
+    /// connections; restricted by [`classify_passive_input`] and gated server-side
+    /// on the pane's current mode (`mouse_tracking` for mouse sequences, `alt_screen`
+    /// for PageUp/PageDown).
     #[serde(rename = "passive_input")]
     PassiveInput { bytes_b64: String },
 }
