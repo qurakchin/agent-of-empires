@@ -2473,7 +2473,25 @@ impl Session {
     /// compare-and-set against the observed owner pair resolves concurrent
     /// vacant claims and refuses to overwrite a heartbeat refreshed later.
     pub fn claim_size_owner(&self, owner_id: &str, ttl: Duration) -> bool {
-        self.claim_owner_at(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, owner_id, ttl)
+        self.claim_owner_at(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, owner_id, &[], ttl)
+    }
+
+    /// Claim the size-owner lock when vacant, stale, already owned by `owner_id`,
+    /// or currently held by one of `previous_owner_ids` (atomic CAS handoff).
+    /// Never steals from an active third-party owner.
+    pub fn claim_or_handoff_size_owner(
+        &self,
+        owner_id: &str,
+        previous_owner_ids: &[&str],
+        ttl: Duration,
+    ) -> bool {
+        self.claim_owner_at(
+            SIZE_OWNER_OPT,
+            SIZE_OWNER_HB_OPT,
+            owner_id,
+            previous_owner_ids,
+            ttl,
+        )
     }
 
     /// Bump the heartbeat iff we still own the lock. Returns false when
@@ -2487,9 +2505,16 @@ impl Session {
     /// compares the exact owner pair it observed and publishes its replacement
     /// in one tmux queue, so a stale claimant cannot overwrite a renewal or a
     /// winner that already claimed a vacant lock.
-    fn claim_owner_at(&self, opt: &str, hb_opt: &str, owner_id: &str, ttl: Duration) -> bool {
+    fn claim_owner_at(
+        &self,
+        opt: &str,
+        hb_opt: &str,
+        owner_id: &str,
+        previous_owner_ids: &[&str],
+        ttl: Duration,
+    ) -> bool {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        self.claim_owner_at_with_deadline(opt, hb_opt, owner_id, ttl, &deadline)
+        self.claim_owner_at_with_deadline(opt, hb_opt, owner_id, previous_owner_ids, ttl, &deadline)
     }
 
     fn set_owner_pair_with_deadline(
@@ -2663,11 +2688,18 @@ impl Session {
         opt: &str,
         hb_opt: &str,
         owner_id: &str,
+        previous_owner_ids: &[&str],
         ttl: Duration,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
-        self.claim_owner_outcome_with_deadline(opt, hb_opt, owner_id, ttl, deadline)
-            == OwnerClaim::Claimed
+        self.claim_owner_outcome_with_deadline(
+            opt,
+            hb_opt,
+            owner_id,
+            previous_owner_ids,
+            ttl,
+            deadline,
+        ) == OwnerClaim::Claimed
     }
 
     fn claim_owner_outcome_with_deadline(
@@ -2675,6 +2707,7 @@ impl Session {
         opt: &str,
         hb_opt: &str,
         owner_id: &str,
+        previous_owner_ids: &[&str],
         ttl: Duration,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> OwnerClaim {
@@ -2689,7 +2722,7 @@ impl Session {
         let now = now_ms();
         let claimable = match current.as_ref() {
             None => true,
-            Some((id, _)) if id == owner_id => true,
+            Some((id, _)) if id == owner_id || previous_owner_ids.contains(&id.as_str()) => true,
             Some((_, hb)) => now.saturating_sub(*hb) > ttl.as_millis() as u64,
         };
         if !claimable {
@@ -2801,6 +2834,7 @@ impl Session {
             VT_OWNER_OPT,
             VT_OWNER_HB_OPT,
             owner_id,
+            &[],
             ttl,
             deadline,
         )
@@ -3371,6 +3405,14 @@ impl Session {
     /// lock is held.
     pub fn size_owner(&self) -> Option<(String, u64)> {
         self.owner_at(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT)
+    }
+
+    /// Read the current size owner only if its heartbeat is still within
+    /// [`SIZE_OWNER_TTL`]. Stale locks from crashed or disconnected owners are
+    /// reported as `None`.
+    pub fn active_size_owner(&self) -> Option<(String, u64)> {
+        self.size_owner()
+            .filter(|(_, hb)| now_ms().saturating_sub(*hb) <= SIZE_OWNER_TTL.as_millis() as u64)
     }
 
     /// Release the lock iff we own it. Restores `window-size latest` once the
@@ -6759,5 +6801,82 @@ mod tests {
                 assert!(started.elapsed() < budget, "{case}: ran to the deadline");
             }
         }
+    }
+
+    #[test]
+    fn active_size_owner_filters_expired_heartbeats() {
+        let guard = TmuxTestSession::new("active_owner_ttl");
+        let name = guard.name();
+        let created = crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", name, "exec sleep 30"])
+            .status()
+            .expect("create tmux session");
+        assert!(created.success());
+        let session = Session::from_name(name);
+
+        assert!(session.claim_size_owner("tui-fresh-1", SIZE_OWNER_TTL));
+        assert_eq!(
+            session.active_size_owner().map(|(id, _)| id),
+            Some("tui-fresh-1".to_string())
+        );
+
+        let expired_hb = now_ms().saturating_sub(SIZE_OWNER_TTL.as_millis() as u64 + 2_000);
+        session.set_user_option(SIZE_OWNER_OPT, "tui-stale-1");
+        session.set_user_option(SIZE_OWNER_HB_OPT, &expired_hb.to_string());
+        assert_eq!(
+            session.size_owner().map(|(id, _)| id),
+            Some("tui-stale-1".to_string())
+        );
+        assert!(session.active_size_owner().is_none());
+    }
+
+    #[test]
+    fn claim_or_handoff_size_owner_allows_previous_ids_and_blocks_third_party() {
+        let guard = TmuxTestSession::new("handoff_owner");
+        let name = guard.name();
+        let created = crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", name, "exec sleep 30"])
+            .status()
+            .expect("create tmux session");
+        assert!(created.success());
+        let session = Session::from_name(name);
+
+        // Vacant claim succeeds.
+        assert!(session.claim_or_handoff_size_owner("tui-ws-1", &[], SIZE_OWNER_TTL));
+        assert_eq!(
+            session.active_size_owner().map(|(id, _)| id),
+            Some("tui-ws-1".to_string())
+        );
+
+        // Self-owned succeeds.
+        assert!(session.claim_or_handoff_size_owner("tui-ws-1", &[], SIZE_OWNER_TTL));
+
+        // Previous owner ID in handoff list succeeds atomically.
+        assert!(session.claim_or_handoff_size_owner("tui-local-1", &["tui-ws-1"], SIZE_OWNER_TTL));
+        assert_eq!(
+            session.active_size_owner().map(|(id, _)| id),
+            Some("tui-local-1".to_string())
+        );
+
+        // Active unlisted third party is never stolen.
+        assert!(!session.claim_or_handoff_size_owner(
+            "tui-local-2",
+            &["tui-ws-other"],
+            SIZE_OWNER_TTL
+        ));
+        assert_eq!(
+            session.active_size_owner().map(|(id, _)| id),
+            Some("tui-local-1".to_string())
+        );
+
+        // Stale unlisted owner is claimable.
+        let expired_hb = now_ms().saturating_sub(SIZE_OWNER_TTL.as_millis() as u64 + 2_000);
+        session.set_user_option(SIZE_OWNER_OPT, "live-web-stale");
+        session.set_user_option(SIZE_OWNER_HB_OPT, &expired_hb.to_string());
+        assert!(session.claim_or_handoff_size_owner("tui-local-2", &[], SIZE_OWNER_TTL));
+        assert_eq!(
+            session.active_size_owner().map(|(id, _)| id),
+            Some("tui-local-2".to_string())
+        );
     }
 }

@@ -43,12 +43,24 @@ fn daemon_live_runtime() -> Option<&'static tokio::runtime::Runtime> {
     .as_ref()
 }
 
+/// Monotonic per-process counter giving every daemon live WS connection a distinct `tui-*` id.
+static DAEMON_LIVE_OWNER_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_daemon_live_owner_id() -> String {
+    format!(
+        "tui-{}-ws-{}",
+        std::process::id(),
+        DAEMON_LIVE_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Commands sent from TUI threads to the daemon live WebSocket task.
 #[derive(Debug)]
 enum DaemonLiveCmd {
     SetWindow(usize),
     SetCadence(bool),
     ClaimAndResize { cols: u16, rows: u16 },
+    ClaimIfVacantAndResize { cols: u16, rows: u16 },
     Resize { cols: u16, rows: u16 },
     Release,
     InputBytes(Vec<u8>),
@@ -71,10 +83,12 @@ pub(super) struct StreamSink {
 #[derive(Clone)]
 pub(super) struct DaemonLiveHandle {
     session_id: Arc<str>,
+    owner_id: Arc<str>,
     cmd_tx: mpsc::UnboundedSender<DaemonLiveCmd>,
     connected: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     is_owner: Arc<AtomicBool>,
+    pending_claim: Arc<AtomicBool>,
     #[allow(dead_code)]
     transport_grid: Arc<AtomicBool>,
     owner_lost: Arc<Mutex<Option<Option<LiveOwnerKind>>>>,
@@ -84,11 +98,17 @@ pub(super) struct DaemonLiveHandle {
     last_cursor: Arc<Mutex<Option<PaneCursor>>>,
     releasing: Arc<AtomicBool>,
     stop_token: CancellationToken,
+    #[cfg(test)]
+    fail_after_input_sends: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl DaemonLiveHandle {
     pub(super) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub(super) fn owner_id(&self) -> &str {
+        &self.owner_id
     }
 
     pub(super) fn is_connected(&self) -> bool {
@@ -113,19 +133,30 @@ impl DaemonLiveHandle {
     pub(super) fn mock_connected_for_session_for_test(
         session_id: &str,
     ) -> (Self, impl FnMut() -> Vec<String> + Send + 'static) {
+        Self::mock_connected_with_owner_for_test(session_id, &next_daemon_live_owner_id())
+    }
+
+    #[cfg(test)]
+    pub(super) fn mock_connected_with_owner_for_test(
+        session_id: &str,
+        owner_id: &str,
+    ) -> (Self, impl FnMut() -> Vec<String> + Send + 'static) {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let handle = Self {
             session_id: Arc::from(session_id),
+            owner_id: Arc::from(owner_id),
             cmd_tx,
             connected: Arc::new(AtomicBool::new(true)),
             failed: Arc::new(AtomicBool::new(false)),
             is_owner: Arc::new(AtomicBool::new(false)),
+            pending_claim: Arc::new(AtomicBool::new(false)),
             transport_grid: Arc::new(AtomicBool::new(false)),
             owner_lost: Arc::new(Mutex::new(None)),
             last_seq: Arc::new(AtomicU64::new(0)),
             last_cursor: Arc::new(Mutex::new(None)),
             releasing: Arc::new(AtomicBool::new(false)),
             stop_token: CancellationToken::new(),
+            fail_after_input_sends: None,
         };
         let drain = move || {
             let mut out = Vec::new();
@@ -134,6 +165,17 @@ impl DaemonLiveHandle {
             }
             out
         };
+        (handle, drain)
+    }
+
+    #[cfg(test)]
+    pub(super) fn mock_connected_fail_after_input_sends_for_test(
+        session_id: &str,
+        succeed_count: usize,
+    ) -> (Self, impl FnMut() -> Vec<String> + Send + 'static) {
+        let (mut handle, drain) = Self::mock_connected_for_session_for_test(session_id);
+        handle.fail_after_input_sends =
+            Some(Arc::new(std::sync::atomic::AtomicUsize::new(succeed_count)));
         (handle, drain)
     }
 
@@ -187,6 +229,7 @@ impl DaemonLiveHandle {
         // Clear any stale release marker so a subsequent external takeover
         // (`is_owner: false`) for this new claim is never swallowed.
         self.releasing.store(false, Ordering::Relaxed);
+        self.pending_claim.store(false, Ordering::Relaxed);
         let _ = self
             .owner_lost
             .lock()
@@ -194,6 +237,23 @@ impl DaemonLiveHandle {
             .take();
         self.cmd_tx
             .send(DaemonLiveCmd::ClaimAndResize { cols, rows })
+            .is_ok()
+    }
+
+    /// Non-stealing claim (optionally resizing when `cols`/`rows` are non-zero).
+    /// Sends `ClaimIfVacant` or `Resize`, so an active third-party owner keeps the lock.
+    pub(super) fn claim_if_vacant_and_resize(&self, cols: u16, rows: u16) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        self.releasing.store(false, Ordering::Relaxed);
+        let _ = self
+            .owner_lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.cmd_tx
+            .send(DaemonLiveCmd::ClaimIfVacantAndResize { cols, rows })
             .is_ok()
     }
 
@@ -219,6 +279,18 @@ impl DaemonLiveHandle {
         if !self.is_connected() || bytes.is_empty() {
             return false;
         }
+        #[cfg(test)]
+        if let Some(rem) = &self.fail_after_input_sends {
+            // `try_update` needs Rust 1.99, newer than the MSRV (1.95) and the Nix toolchain.
+            #[allow(deprecated)]
+            let prev = rem.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n > 0).then(|| n - 1)
+            });
+            if prev.is_err() {
+                self.stop();
+                return false;
+            }
+        }
         self.cmd_tx.send(DaemonLiveCmd::InputBytes(bytes)).is_ok()
     }
 
@@ -243,6 +315,7 @@ impl DaemonLiveHandle {
         self.failed.store(true, Ordering::Relaxed);
         self.connected.store(false, Ordering::Relaxed);
         self.is_owner.store(false, Ordering::Relaxed);
+        self.pending_claim.store(false, Ordering::Relaxed);
         self.releasing.store(false, Ordering::Relaxed);
         self.stop_token.cancel();
         let _ = self.cmd_tx.send(DaemonLiveCmd::Stop);
@@ -250,6 +323,7 @@ impl DaemonLiveHandle {
 }
 
 /// Spawn a daemon live WS client on the shared background Tokio runtime.
+#[cfg(test)]
 pub(super) fn spawn_daemon_live(
     endpoint: DaemonEndpoint,
     session_id: String,
@@ -257,16 +331,38 @@ pub(super) fn spawn_daemon_live(
     initial_fast: bool,
     sink: StreamSink,
 ) -> DaemonLiveHandle {
-    spawn_daemon_live_with_read_timeout(
+    spawn_daemon_live_with_handoff(
         endpoint,
         session_id,
         initial_lines,
         initial_fast,
+        None,
+        sink,
+    )
+}
+
+/// Spawn a daemon live WS client that optionally hands off ownership from a previous
+/// local `tui-*` WS connection id via a one-shot server CAS.
+pub(super) fn spawn_daemon_live_with_handoff(
+    endpoint: DaemonEndpoint,
+    session_id: String,
+    initial_lines: usize,
+    initial_fast: bool,
+    handoff_from: Option<String>,
+    sink: StreamSink,
+) -> DaemonLiveHandle {
+    spawn_daemon_live_with_read_timeout_and_handoff(
+        endpoint,
+        session_id,
+        initial_lines,
+        initial_fast,
+        handoff_from,
         sink,
         WS_READ_TIMEOUT,
     )
 }
 
+#[cfg(test)]
 fn spawn_daemon_live_with_read_timeout(
     endpoint: DaemonEndpoint,
     session_id: String,
@@ -275,10 +371,32 @@ fn spawn_daemon_live_with_read_timeout(
     sink: StreamSink,
     read_timeout: Duration,
 ) -> DaemonLiveHandle {
+    spawn_daemon_live_with_read_timeout_and_handoff(
+        endpoint,
+        session_id,
+        initial_lines,
+        initial_fast,
+        None,
+        sink,
+        read_timeout,
+    )
+}
+
+fn spawn_daemon_live_with_read_timeout_and_handoff(
+    endpoint: DaemonEndpoint,
+    session_id: String,
+    initial_lines: usize,
+    initial_fast: bool,
+    handoff_from: Option<String>,
+    sink: StreamSink,
+    read_timeout: Duration,
+) -> DaemonLiveHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let owner_id = next_daemon_live_owner_id();
     let connected = Arc::new(AtomicBool::new(false));
     let failed = Arc::new(AtomicBool::new(false));
     let is_owner = Arc::new(AtomicBool::new(false));
+    let pending_claim = Arc::new(AtomicBool::new(false));
     let transport_grid = Arc::new(AtomicBool::new(false));
     let owner_lost = Arc::new(Mutex::new(None));
     let last_seq = Arc::new(AtomicU64::new(0));
@@ -288,22 +406,27 @@ fn spawn_daemon_live_with_read_timeout(
 
     let handle = DaemonLiveHandle {
         session_id: Arc::from(session_id.as_str()),
+        owner_id: Arc::from(owner_id.as_str()),
         cmd_tx,
         connected: connected.clone(),
         failed: failed.clone(),
         is_owner: is_owner.clone(),
+        pending_claim: pending_claim.clone(),
         transport_grid: transport_grid.clone(),
         owner_lost: owner_lost.clone(),
         last_seq: last_seq.clone(),
         last_cursor: last_cursor.clone(),
         releasing: releasing.clone(),
         stop_token: stop_token.clone(),
+        #[cfg(test)]
+        fail_after_input_sends: None,
     };
 
     let state = StreamShared {
         connected,
         failed,
         is_owner,
+        pending_claim,
         transport_grid,
         owner_lost,
         last_seq,
@@ -316,6 +439,8 @@ fn spawn_daemon_live_with_read_timeout(
         rt.spawn(run_stream(
             endpoint,
             session_id,
+            owner_id,
+            handoff_from,
             initial_lines,
             initial_fast,
             cmd_rx,
@@ -326,6 +451,7 @@ fn spawn_daemon_live_with_read_timeout(
     } else {
         state.failed.store(true, Ordering::Relaxed);
         state.is_owner.store(false, Ordering::Relaxed);
+        state.pending_claim.store(false, Ordering::Relaxed);
         if let Some(cb) = sink.on_exit {
             cb();
         }
@@ -338,6 +464,7 @@ struct StreamShared {
     connected: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     is_owner: Arc<AtomicBool>,
+    pending_claim: Arc<AtomicBool>,
     #[allow(dead_code)]
     transport_grid: Arc<AtomicBool>,
     owner_lost: Arc<Mutex<Option<Option<LiveOwnerKind>>>>,
@@ -446,6 +573,13 @@ fn encode_cmd(cmd: DaemonLiveCmd) -> Vec<WsMessage> {
                 ]
             }
         }
+        DaemonLiveCmd::ClaimIfVacantAndResize { cols, rows } => {
+            if cols == 0 || rows == 0 {
+                vec![json(&LiveClientMessage::ClaimIfVacant)]
+            } else {
+                vec![json(&LiveClientMessage::Resize { cols, rows })]
+            }
+        }
         DaemonLiveCmd::Resize { cols, rows } => {
             vec![json(&LiveClientMessage::Resize { cols, rows })]
         }
@@ -472,6 +606,8 @@ pub(super) fn e2e_gate_active() -> bool {
 async fn run_stream(
     endpoint: DaemonEndpoint,
     session_id: String,
+    owner_id: String,
+    handoff_from: Option<String>,
     initial_lines: usize,
     initial_fast: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<DaemonLiveCmd>,
@@ -480,18 +616,25 @@ async fn run_stream(
     read_timeout: Duration,
 ) {
     let path = format!("/sessions/{session_id}/live-ws");
+    let query = match handoff_from.as_deref() {
+        Some(prev) if !prev.is_empty() && prev != owner_id => {
+            format!("client=tui&owner_id={owner_id}&handoff_from={prev}")
+        }
+        _ => format!("client=tui&owner_id={owner_id}"),
+    };
     let socket = tokio::select! {
         biased;
         _ = state.stop_token.cancelled() => {
             state.connected.store(false, Ordering::Relaxed);
             state.failed.store(true, Ordering::Relaxed);
             state.is_owner.store(false, Ordering::Relaxed);
+            state.pending_claim.store(false, Ordering::Relaxed);
             if let Some(cb) = sink.on_exit.take() {
                 cb();
             }
             return;
         }
-        res = connect(&endpoint, &path, Some("client=tui")) => match res {
+        res = connect(&endpoint, &path, Some(&query)) => match res {
             Ok(socket) => socket,
             Err(err) => {
                 tracing::debug!(target: "tui.daemon_live", session = %session_id, error = %err, "daemon live-ws connect failed; falling back");
@@ -584,6 +727,9 @@ async fn run_stream(
                             if let DaemonLiveCmd::SetWindow(lines) = cmd {
                                 window_lines = lines.max(50);
                             }
+                            if matches!(cmd, DaemonLiveCmd::ClaimIfVacantAndResize { .. }) {
+                                state.pending_claim.store(true, Ordering::Relaxed);
+                            }
                             let mut failed_send = false;
                             for msg in encode_cmd(cmd) {
                                 if !send_timed!(ws_tx, msg) {
@@ -651,7 +797,11 @@ async fn run_stream(
                                         }
                                         LiveServerMessage::SizeOwner { is_owner, owner } => {
                                             let was_owner = state.is_owner.swap(is_owner, Ordering::Relaxed);
-                                            if was_owner && !is_owner && !state.releasing.swap(false, Ordering::Relaxed) {
+                                            let was_pending_claim = state.pending_claim.swap(false, Ordering::Relaxed);
+                                            if !is_owner
+                                                && (was_owner || was_pending_claim)
+                                                && !state.releasing.swap(false, Ordering::Relaxed)
+                                            {
                                                 *state.owner_lost.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
                                             } else if is_owner {
                                                 state.releasing.store(false, Ordering::Relaxed);
@@ -688,6 +838,7 @@ async fn run_stream(
     state.connected.store(false, Ordering::Relaxed);
     state.failed.store(true, Ordering::Relaxed);
     state.is_owner.store(false, Ordering::Relaxed);
+    state.pending_claim.store(false, Ordering::Relaxed);
     if let Some(cb) = sink.on_exit.take() {
         cb();
     }
@@ -1468,6 +1619,76 @@ mod tests {
             "WsMessage::Ping must reset read timeout and keep stream connected"
         );
         assert!(!handle.is_failed());
+        handle.stop();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn claim_if_vacant_denied_records_owner_lost_kind() {
+        use axum::extract::ws::{Message, WebSocketUpgrade};
+        use axum::routing::get;
+        use axum::Router;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/sessions/{id}/live-ws",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if let Message::Text(text) = msg {
+                            if text.contains("claim_if_vacant") {
+                                let reply = serde_json::json!({
+                                    "type": "size_owner",
+                                    "is_owner": false,
+                                    "owner": "web"
+                                })
+                                .to_string();
+                                let _ = socket.send(Message::Text(reply.into())).await;
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                })
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let endpoint =
+            DaemonEndpoint::new(format!("http://{addr}"), None, crate::daemon::Source::Env);
+        let handle = spawn_daemon_live(
+            endpoint,
+            "s-claim-denied".into(),
+            60,
+            true,
+            StreamSink {
+                on_frame: Box::new(|_, _, _| {}),
+                on_clipboard: Box::new(|_| {}),
+                is_current: Box::new(|| true),
+                on_exit: None,
+            },
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !handle.is_connected() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(handle.is_connected());
+        assert!(handle.claim_if_vacant_and_resize(0, 0));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut lost = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(kind) = handle.take_owner_lost() {
+                lost = Some(kind);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lost, Some(Some(LiveOwnerKind::Web)));
         handle.stop();
         server.abort();
     }

@@ -248,7 +248,12 @@ impl HomeView {
             .preview_capture_worker
             .as_ref()
             .filter(|_| self.preview_capture_target.as_deref() == Some(tmux_name.as_str()))
-            .and_then(live_send::LiveCaptureWorker::daemon_live_handle);
+            .and_then(|w| {
+                self.live_send
+                    .as_ref()
+                    .and_then(|state| state.session_id.as_deref())
+                    .and_then(|sid| w.daemon_live_handle_for_session(sid))
+            });
         let daemon_live_slot = self
             .preview_capture_worker
             .as_ref()
