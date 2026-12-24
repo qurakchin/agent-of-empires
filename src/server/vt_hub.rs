@@ -224,11 +224,32 @@ impl VtHub {
         }
     }
 
+    /// Retain `channel` as warm. Dropping evicted/dead `VtChannel`s can fork `tmux`
+    /// and join the reader thread, so async callers must use [`Self::retain_warm_async`].
     #[cfg(unix)]
     pub(crate) fn retain_warm(&self, tmux_name: &str, channel: Arc<crate::tmux::vt::VtChannel>) {
         self.warm.retain_warm_at(tmux_name, channel, Instant::now());
     }
 
+    /// Offload [`Self::retain_warm`] onto Tokio's blocking pool so async workers
+    /// never stall on `VtChannel::drop`.
+    #[cfg(unix)]
+    pub(crate) async fn retain_warm_async(
+        self: &Arc<Self>,
+        tmux_name: String,
+        channel: Arc<crate::tmux::vt::VtChannel>,
+    ) {
+        let hub = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            hub.retain_warm(&tmux_name, channel);
+        })
+        .await;
+    }
+
+    /// Evict the warm cache entry for `tmux_name` without closing active
+    /// `owner_events` subscribers. Dropping the evicted `VtChannel` can fork
+    /// `tmux` and join the reader thread, so async callers must use
+    /// [`Self::evict_async`].
     pub(crate) fn evict(&self, tmux_name: &str) {
         #[cfg(unix)]
         self.warm.evict(tmux_name);
@@ -236,7 +257,17 @@ impl VtHub {
             .owner_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        events.retain(|k, tx| k != tmux_name && tx.receiver_count() > 0);
+        events.retain(|_, tx| tx.receiver_count() > 0);
+    }
+
+    /// Offload [`Self::evict`] onto Tokio's blocking pool so async workers never
+    /// stall on `VtChannel::drop`.
+    pub(crate) async fn evict_async(self: &Arc<Self>, tmux_name: String) {
+        let hub = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            hub.evict(&tmux_name);
+        })
+        .await;
     }
 
     pub(crate) fn sweep_expired(&self) -> usize {
@@ -526,5 +557,25 @@ mod tests {
         drop(rx2);
         hub.sweep_expired();
         assert!(hub.owner_events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn evict_preserves_active_owner_event_subscribers() {
+        let hub = VtHub::new();
+        let mut rx1 = hub.subscribe_owner_changes("aoe_demo");
+        let mut rx2 = hub.subscribe_owner_changes("aoe_demo");
+        hub.evict("aoe_demo");
+        hub.notify_owner_changed("aoe_demo", "live-2");
+        assert_eq!(rx1.try_recv().unwrap(), "live-2");
+        assert_eq!(rx2.try_recv().unwrap(), "live-2");
+    }
+
+    #[tokio::test]
+    async fn evict_async_completes_and_preserves_active_owner_events() {
+        let hub = Arc::new(VtHub::new());
+        let mut rx = hub.subscribe_owner_changes("aoe_async");
+        hub.evict_async("aoe_async".to_owned()).await;
+        hub.notify_owner_changed("aoe_async", "tui-7");
+        assert_eq!(rx.try_recv().unwrap(), "tui-7");
     }
 }

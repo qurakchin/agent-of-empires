@@ -252,5 +252,5 @@ test("real tmux Route A: simultaneous Web + client=tui share grid:true on a sing
     .trim()
     .split("\n")
     .filter((line) => line.toLowerCase().includes("shared-pipe") && line.endsWith(" 1"));
-  expect(activePipes.length).toBeLessThanOrEqual(1);
+  expect(activePipes.length).toBe(1);
 });

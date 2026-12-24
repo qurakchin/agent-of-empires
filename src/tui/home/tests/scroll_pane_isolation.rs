@@ -558,6 +558,7 @@ fn alt_screen_batched_wheel_sends_single_passive_input_ws_frame() {
             }),
             on_clipboard: Box::new(|_| {}),
             is_current: Box::new(|| true),
+            on_exit: None,
         },
     );
     let _stop_guard = StopOnDrop(handle.clone());
