@@ -75,7 +75,9 @@ use self::icons::{
     ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
     ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
 };
-use self::preview::{PreviewCache, PreviewSelection, PreviewTextView, PreviewTimings};
+use self::preview::{
+    InfoSelection, PreviewCache, PreviewInfoText, PreviewSelection, PreviewTextView, PreviewTimings,
+};
 use self::rows::{project_group_key, project_view_path};
 pub(super) use self::watchers::{
     log_legacy_duplicates_once, ConfigRefreshOrigin, ConfigWatchState, DiskWatchState,
@@ -88,6 +90,7 @@ pub(super) enum DragKind {
     ListDivider,
     StackedListDivider,
     PreviewSelect,
+    InfoSelect,
     SettingsScrollbar,
 }
 
@@ -634,6 +637,9 @@ pub struct HomeView {
     pub(super) preview_pane_area: Rect,
     pub(super) preview_visible_rows: usize,
     pub(super) preview_text_view: PreviewTextView,
+    /// The info header painted this frame, when one is visible. Selection text is
+    /// read from its column maps so it matches the painted rows.
+    pub(super) preview_info: Option<PreviewInfoText>,
     /// The half of a split that isn't focused; empty while it has no pane on screen.
     pub(super) split_passive_view: PreviewTextView,
     pub(in crate::tui) preview_outer_area: Rect,
@@ -704,6 +710,7 @@ pub struct HomeView {
     pub(super) preview_autoscroll_at: Option<std::time::Instant>,
 
     pub(super) preview_selection: Option<PreviewSelection>,
+    pub(super) info_selection: Option<InfoSelection>,
     pub(super) preview_click_seed: Option<u16>,
 
     /// Copy text is read from the next frame's buffer; after `draw` returns the buffers are swapped.

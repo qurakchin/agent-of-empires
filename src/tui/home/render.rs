@@ -36,6 +36,27 @@ fn subagent_window(
     (subagents, total.saturating_sub(subagents.len()))
 }
 
+/// Paint the selected screen rects with a contrasting background. Cells outside
+/// the buffer are skipped: a resize mid-drag can leave a stale extent off-screen.
+fn paint_selection_rects(buf: &mut Buffer, segments: &[Rect], bg: Color, fg: Color) {
+    let buf_area = buf.area;
+    for segment in segments {
+        let clipped = segment.intersection(buf_area);
+        if clipped.width == 0 || clipped.height == 0 {
+            continue;
+        }
+        for row in clipped.y..clipped.bottom() {
+            for col in clipped.x..clipped.right() {
+                let cell = &mut buf[(col, row)];
+                cell.set_bg(bg);
+                // Force a high-contrast foreground so ANSI-painted bright/dim agent
+                // output stays readable on the new background.
+                cell.set_fg(fg);
+            }
+        }
+    }
+}
+
 /// Derive a frame offset from a session's creation timestamp so that
 /// sessions started at different times show visually distinct spinner positions.
 fn session_offset(created_at: &Timestamp) -> usize {
@@ -3731,6 +3752,7 @@ impl HomeView {
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.split_passive_view = Default::default();
         self.drawn_preview = None;
+        self.preview_info = None;
         if self.render_hover_preview(frame, area, theme) {
             return;
         }
@@ -3998,15 +4020,22 @@ impl HomeView {
                     show_info,
                     inst.map(preview::agent_info_height).unwrap_or(0),
                 );
-                if let (Some(info_area), Some(inst)) = (layout.info, inst) {
-                    preview::Preview::render_info(
-                        frame,
-                        info_area,
-                        inst,
-                        theme,
-                        self.idle_decay_window,
-                    );
-                }
+                let painted_info = match (layout.info, inst) {
+                    (Some(info_area), Some(inst)) => {
+                        let lines = preview::Preview::render_info(
+                            frame,
+                            info_area,
+                            inst,
+                            theme,
+                            self.idle_decay_window,
+                        );
+                        Some((info_area, lines))
+                    }
+                    _ => None,
+                };
+                self.preview_info = painted_info.map(|(area, lines)| {
+                    crate::tui::home::PreviewInfoText::from_lines(area, &lines)
+                });
                 // No ` Output ` banner row: the transcript block has its own titled
                 // border, so the banner slot stays a blank separator.
                 let geometry = view
@@ -4099,7 +4128,7 @@ impl HomeView {
                         .map_or(0, |t| t.lines.len());
                     self.set_preview_text_view(pane_area, total_lines);
 
-                    if let Some(id) = &self.selected_session {
+                    let painted_info = if let Some(id) = &self.selected_session {
                         if let Some(inst) = self.get_instance(id) {
                             Preview::render_with_cache(
                                 frame,
@@ -4114,14 +4143,20 @@ impl HomeView {
                                 self.idle_decay_window,
                                 compact,
                                 show_info,
-                            );
+                            )
+                        } else {
+                            None
                         }
                     } else {
                         let hint = Paragraph::new("Select a session to preview")
                             .style(Style::default().fg(theme.dimmed))
                             .alignment(Alignment::Center);
                         frame.render_widget(hint, inner);
-                    }
+                        None
+                    };
+                    self.preview_info = painted_info.map(|(area, lines)| {
+                        crate::tui::home::PreviewInfoText::from_lines(area, &lines)
+                    });
                 }
             }
             ViewMode::Terminal => {
@@ -4198,7 +4233,7 @@ impl HomeView {
                     };
 
                     // Now borrow instance for rendering
-                    if let Some(inst) = self.get_instance(&id) {
+                    let painted_info = if let Some(inst) = self.get_instance(&id) {
                         let cache = match terminal_mode {
                             TerminalMode::Container => &self.container_terminal_preview_cache,
                             TerminalMode::Host => &self.terminal_preview_cache,
@@ -4218,8 +4253,13 @@ impl HomeView {
                             compact,
                             show_info,
                             &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
-                        );
-                    }
+                        )
+                    } else {
+                        None
+                    };
+                    self.preview_info = painted_info.map(|(area, lines)| {
+                        crate::tui::home::PreviewInfoText::from_lines(area, &lines)
+                    });
                 } else {
                     let hint = Paragraph::new("Select a session to preview terminal")
                         .style(Style::default().fg(theme.dimmed))
@@ -4262,7 +4302,7 @@ impl HomeView {
                         .map_or(0, |t| t.lines.len());
                     self.set_preview_text_view(pane_area, total_lines);
 
-                    if let Some(inst) = self.get_instance(&id) {
+                    let painted_info = if let Some(inst) = self.get_instance(&id) {
                         Preview::render_terminal_preview(
                             frame,
                             inner,
@@ -4277,8 +4317,13 @@ impl HomeView {
                             compact,
                             show_info,
                             &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
-                        );
-                    }
+                        )
+                    } else {
+                        None
+                    };
+                    self.preview_info = painted_info.map(|(area, lines)| {
+                        crate::tui::home::PreviewInfoText::from_lines(area, &lines)
+                    });
                 } else {
                     let hint = Paragraph::new("Select a session to preview tool")
                         .style(Style::default().fg(theme.dimmed))
@@ -4478,51 +4523,40 @@ impl HomeView {
     /// styles. Cells outside the buffer are skipped: a resize mid-drag can leave a stale
     /// extent off-screen for a frame.
     fn paint_preview_selection(&mut self, frame: &mut Frame, theme: &Theme) {
-        let Some(sel) = self.preview_selection else {
-            return;
-        };
-        let view = self.preview_text_view;
-        let pane = view.pane;
-        // Screen rects for the visible slice: a selection scrolled partly off screen
-        // paints only the rows still in view, while the copy spans the full range.
-        let segments = sel.screen_flow_rects(view);
         // Capture the selected text only on the first render after a finalized drag;
-        // later renders just keep painting. The copy comes from the parsed scrollback
-        // cache, so it includes lines that scrolled out of view.
-        let capture = self.preview_copy_pending;
-        if capture {
+        // later renders just keep painting.
+        if self.preview_copy_pending {
             self.preview_copy_pending = false;
-            self.preview_copy_text = self.extract_preview_selection_text();
+            self.preview_copy_text = if self.info_selection.is_some() {
+                self.extract_info_selection_text()
+            } else {
+                self.extract_preview_selection_text()
+            };
         }
-        if segments.is_empty() {
+        let output_segments = self.preview_selection.map(|sel| {
+            let view = self.preview_text_view;
+            (sel.finalized, sel.screen_flow_rects(view))
+        });
+        let info_segments = self.info_selection.and_then(|sel| {
+            let info = self.preview_info.as_ref()?;
+            Some((
+                sel.finalized,
+                sel.screen_flow_rects(info.pane, info.row_count()),
+            ))
+        });
+        if output_segments.is_none() && info_segments.is_none() {
             return;
         }
         let buf = frame.buffer_mut();
-        let buf_area = buf.area;
-        // After release the highlight darkens slightly so "finalized + copied" reads
-        // differently from an in-progress drag.
-        let bg = if sel.finalized {
-            theme.selection
-        } else {
-            theme.session_selection
-        };
-        for segment in segments {
-            let clipped = segment.intersection(pane);
-            if clipped.width == 0 || clipped.height == 0 {
-                continue;
-            }
-            for row in clipped.y..clipped.bottom() {
-                for col in clipped.x..clipped.right() {
-                    if !buf_area.contains(Position::from((col, row))) {
-                        continue;
-                    }
-                    let cell = &mut buf[(col, row)];
-                    cell.set_bg(bg);
-                    // Force a high-contrast foreground so ANSI-painted bright/dim agent
-                    // output stays readable on the new background.
-                    cell.set_fg(theme.text);
-                }
-            }
+        for (finalized, segments) in [output_segments, info_segments].into_iter().flatten() {
+            // After release the highlight darkens slightly so "finalized + copied" reads
+            // differently from an in-progress drag.
+            let bg = if finalized {
+                theme.selection
+            } else {
+                theme.session_selection
+            };
+            paint_selection_rects(buf, &segments, bg, theme.text);
         }
     }
 

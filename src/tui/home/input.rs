@@ -8,7 +8,7 @@ use tui_input::Input;
 use super::bindings::{self, ActionId};
 use super::plugin_pages::{PageIntent, PageKey, PAGE_ENDED};
 use super::{
-    live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
+    live_send, DragKind, HomeView, InfoSelection, NamespaceIntent, PendingExtensionDecision,
     PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
 };
 use crate::plugin::ui_state::TerminalPageState;
@@ -709,6 +709,16 @@ impl HomeView {
         self.preview_area.contains(Position::from((col, row)))
     }
 
+    /// True over the preview's content area, excluding a visible info header so
+    /// forwarding, hover and double-click never fire on the selectable info rows.
+    fn hit_preview_output(&self, col: u16, row: u16) -> bool {
+        self.hit_preview(col, row)
+            && !self
+                .preview_info
+                .as_ref()
+                .is_some_and(|info| info.pane.contains(Position::from((col, row))))
+    }
+
     /// The diff pane, or the whole screen while a diff modal is open.
     pub fn hit_diff(&self, col: u16, row: u16) -> bool {
         self.diff_view.as_ref().is_some_and(DiffView::has_modal)
@@ -1089,11 +1099,36 @@ impl HomeView {
         if self.has_non_live_send_overlay() {
             return false;
         }
+        // The fixed info header selects its own painted rows; starting here drops
+        // any output selection and never scrolls or freezes the live preview.
+        let info_cell = self
+            .preview_info
+            .as_ref()
+            .filter(|info| info.contains(col, row))
+            .map(|info| info.screen_to_content(col, row));
+        if let Some(cell) = info_cell {
+            self.preview_selection = None;
+            self.preview_click_seed = None;
+            self.preview_drag_pos = None;
+            self.preview_autoscroll_at = None;
+            self.preview_copy_pending = false;
+            self.preview_copy_text = None;
+            self.info_selection = Some(InfoSelection {
+                anchor: cell,
+                extent: cell,
+                finalized: false,
+            });
+            self.drag_state = Some(DragKind::InfoSelect);
+            return true;
+        }
         // Seed the selection in content coords so it survives a scroll and can span more
         // than one page. `contains` also requires a painted content row, so a drag over an
         // empty pane is a no-op rather than a phantom selection.
         let view = self.preview_text_view;
         if view.contains(col, row) {
+            self.info_selection = None;
+            self.preview_copy_pending = false;
+            self.preview_copy_text = None;
             let previous_offset = self.preview_scroll_offset;
             self.seed_preview_scroll_from_view();
             self.preview_click_seed = (previous_offset != self.preview_scroll_offset)
@@ -1126,11 +1161,15 @@ impl HomeView {
             return false;
         }
         // Live mode keeps the separator interactive; real overlays end the gesture.
-        let drag_is_preview = matches!(self.drag_state, Some(DragKind::PreviewSelect));
+        let drag_is_preview = matches!(
+            self.drag_state,
+            Some(DragKind::PreviewSelect | DragKind::InfoSelect)
+        );
         if self.has_non_live_send_overlay() && self.drag_state.is_some() {
             if drag_is_preview {
                 self.drag_state = None;
                 self.preview_selection = None;
+                self.info_selection = None;
                 self.preview_copy_pending = false;
                 self.preview_copy_text = None;
             } else {
@@ -1190,6 +1229,23 @@ impl HomeView {
                 self.preview_drag_pos = Some((col, row));
                 let new_extent = view.screen_to_content(col, row);
                 let Some(sel) = self.preview_selection.as_mut() else {
+                    return false;
+                };
+                if sel.extent == new_extent {
+                    return false;
+                }
+                sel.extent = new_extent;
+                true
+            }
+            Some(DragKind::InfoSelect) => {
+                let Some(new_extent) = self
+                    .preview_info
+                    .as_ref()
+                    .map(|info| info.screen_to_content(col, row))
+                else {
+                    return false;
+                };
+                let Some(sel) = self.info_selection.as_mut() else {
                     return false;
                 };
                 if sel.extent == new_extent {
@@ -1362,6 +1418,18 @@ impl HomeView {
                 }
                 self.preview_click_seed = None;
             }
+            DragKind::InfoSelect => {
+                // Same bare-click rule as the output pane: a single-cell selection is
+                // dismissed instead of copied.
+                if let Some(sel) = self.info_selection {
+                    if sel.anchor == sel.extent {
+                        self.info_selection = None;
+                    } else if let Some(s) = self.info_selection.as_mut() {
+                        s.finalized = true;
+                        self.preview_copy_pending = true;
+                    }
+                }
+            }
             // The offset was applied live on each move; the release just
             // ends the gesture. Nothing to persist (scroll is view state).
             DragKind::SettingsScrollbar => {}
@@ -1369,10 +1437,14 @@ impl HomeView {
         true
     }
 
-    /// Whether `drag_state` is a PreviewSelect rather than a divider drag or nothing. The
-    /// Down(Left) handler in `app.rs` uses it to tell which `handle_drag_start` installed.
+    /// Whether `drag_state` is a preview text selection rather than a divider drag or
+    /// nothing. The Down(Left) handler in `app.rs` uses it to tell which
+    /// `handle_drag_start` installed.
     pub fn is_preview_select_dragging(&self) -> bool {
-        matches!(self.drag_state, Some(DragKind::PreviewSelect))
+        matches!(
+            self.drag_state,
+            Some(DragKind::PreviewSelect | DragKind::InfoSelect)
+        )
     }
 
     /// Join the text under the current preview selection into a tmux-style flow string,
@@ -1447,6 +1519,45 @@ impl HomeView {
         Some(out)
     }
 
+    /// Join the text under the current info-header selection. The info rows are
+    /// fixed on screen, so this slices the column map captured at render time.
+    pub(super) fn extract_info_selection_text(&self) -> Option<String> {
+        let sel = self.info_selection?;
+        let info = self.preview_info.as_ref()?;
+        let width = info.pane.width;
+        let row_count = info.row_count();
+        if width == 0 || row_count == 0 {
+            return None;
+        }
+        let ((start_col, start_row), (end_col, end_row)) = sel.ordered();
+        let start_row = start_row as usize;
+        let end_row = (end_row as usize).min(row_count - 1);
+        if start_row > end_row {
+            return None;
+        }
+        let mut out = String::new();
+        for row in start_row..=end_row {
+            let from = if row == start_row { start_col } else { 0 };
+            let to_excl = if row == end_row {
+                end_col.saturating_add(1).min(width)
+            } else {
+                width
+            };
+            if to_excl > from {
+                if let Some(line) = info.lines.get(row) {
+                    out.push_str(line.slice(from, to_excl).trim_end());
+                }
+            }
+            if row < end_row {
+                out.push('\n');
+            }
+        }
+        if out.chars().all(char::is_whitespace) {
+            return None;
+        }
+        Some(out)
+    }
+
     /// Drain the text captured on the last render that painted a finalized preview
     /// selection. `Some` exactly once per finalized drag; `App` calls it after the draw.
     pub fn take_preview_copy_text(&mut self) -> Option<String> {
@@ -1456,10 +1567,15 @@ impl HomeView {
     /// Discard any in-flight preview selection, so interacting with the TUI dismisses the
     /// highlight. True when state changed, so the caller can redraw.
     pub fn clear_preview_selection(&mut self) -> bool {
-        if self.preview_selection.take().is_some() {
+        let had_selection = self.preview_selection.take().is_some();
+        let had_info = self.info_selection.take().is_some();
+        if had_selection || had_info {
             // Cancel any in-progress drag too, so the next Up(Left) can't re-finalize a
             // stale selection and the edge auto-scroll stops chasing a cleared one.
-            if matches!(self.drag_state, Some(DragKind::PreviewSelect)) {
+            if matches!(
+                self.drag_state,
+                Some(DragKind::PreviewSelect | DragKind::InfoSelect)
+            ) {
                 self.drag_state = None;
             }
             self.preview_drag_pos = None;
@@ -5719,7 +5835,7 @@ impl HomeView {
                 if self.has_non_live_send_overlay() {
                     return false;
                 }
-                if !self.hit_preview(col, row) {
+                if !self.hit_preview_output(col, row) {
                     return false;
                 }
                 (base(b), false, false)
@@ -5769,7 +5885,7 @@ impl HomeView {
     pub fn forward_hover_to_preview(&mut self, col: u16, row: u16) -> bool {
         if !self.preview_accepts_input()
             || self.has_non_live_send_overlay()
-            || !self.hit_preview(col, row)
+            || !self.hit_preview_output(col, row)
         {
             self.hover_forward_cell = None;
             return false;
@@ -7111,7 +7227,7 @@ impl HomeView {
         if modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
             return None;
         }
-        if self.has_non_live_send_overlay() || !self.hit_preview(col, row) {
+        if self.has_non_live_send_overlay() || !self.hit_preview_output(col, row) {
             return None;
         }
         // Match the same cell, not just the row: a sidebar row identifies an item, but a
