@@ -265,6 +265,7 @@
         "auto_stop_idle_secs": "number",
         "confirm_before_quit": "boolean",
         "confirm_delete": "boolean",
+        "confirm_start_stopped_sessions": "boolean",
         "conversation_summary": "boolean",
         "custom_agents": {
           "mine": "string"
@@ -1161,6 +1162,7 @@
       "smart_rename_attempted": "boolean",
       "snoozed_until": "string",
       "status": "string",
+      "stop_cause": "string",
       "suggestion": {
         "id": "string",
         "profile": "string",

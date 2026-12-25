@@ -89,6 +89,7 @@ impl Instance {
             snoozed_until: None,
             unread: false,
             idle_dormant_since: None,
+            stop_cause: None,
             pinned_at: None,
             account_pinned: false,
             trashed_at: None,

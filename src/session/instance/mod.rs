@@ -21,6 +21,7 @@ use crate::session::environment::{
     build_docker_env_args_with_managed_codex_home, shell_escape, shell_escape_script_word,
 };
 use crate::session::poller::SessionPoller;
+use crate::session::stop::StopCause;
 use crate::tmux;
 
 use crate::session::capture::{
@@ -806,7 +807,7 @@ pub struct Instance {
 
     /// Snooze marker, a "temporary archive." When `snoozed_until` is in the
     /// future, the session sorts to tier 99 alongside archived rows and
-    /// renders italic+dim with a `z ` prefix plus a remaining-time readout
+    /// renders italic+dim with its `◔` logo plus a remaining-time readout
     /// in the age column. When the timestamp falls into the past, the
     /// `is_snoozed()` predicate returns false and the row naturally rejoins
     /// the active rows (the stale timestamp stays on disk until
@@ -839,6 +840,16 @@ pub struct Instance {
     /// the UI sort and exists only to suppress auto-respawn. See #1689.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_dormant_since: Option<Timestamp>,
+
+    /// Why this Session last stopped (`User` or `IdleTimeout`). Pure
+    /// presentation metadata for the sidebar stop marker and the implicit-start
+    /// confirmation; it is written by the stop commit and cleared by a launch
+    /// commit, never by `touch_last_accessed`, `unarchive`, trash or restore.
+    /// See `instance/flags.rs` for the authoritative boundary against
+    /// `idle_dormant_since`. Additive: absent on older rows, so no migration is
+    /// needed and old Stopped rows keep today's no-marker, no-confirm behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<StopCause>,
 
     /// Pin marker: every Client lifts a pinned row to the top of its header under
     /// every sort. Mutually exclusive with the sink states (`archived_at`,

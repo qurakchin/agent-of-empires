@@ -658,6 +658,10 @@ impl HomeView {
             instance.agent_pane.clone_from(&row.agent_pane);
             instance.auxiliary.clone_from(&row.auxiliary);
             instance.unread = row.unread;
+            instance.stop_cause = row
+                .stop_cause
+                .as_deref()
+                .and_then(crate::session::StopCause::parse_wire);
             instance.yolo_mode = row.yolo_mode;
             instance.scratch = row.scratch;
             instance.notify_on_waiting = row.notify_on_waiting;

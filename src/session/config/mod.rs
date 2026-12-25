@@ -1691,7 +1691,7 @@ pub struct SessionConfig {
     pub strict_hotkeys: bool,
 
     /// Default snooze for `aoe session snooze` (1-43200 min, picker overrides).
-    /// The TUI keeps a snoozed row in place, dimmed with a `z ` prefix and its
+    /// The TUI keeps a snoozed row in place, dimmed with a `◔` logo and its
     /// remaining time; the web dashboard sinks it. Either way it returns to
     /// normal when the timer expires.
     #[serde(default = "default_snooze_duration_minutes")]
@@ -1802,6 +1802,21 @@ pub struct SessionConfig {
         summary = "In seconds; 0 never stops them. A Session with a terminal attached is never stopped. Needs the Daemon running."
     )]
     pub auto_stop_idle_secs: u32,
+
+    /// Ask for confirmation before an implicit click / Enter / Tab starts a
+    /// Session whose last stop recorded a cause (manual Stop or idle timeout).
+    /// On by default. Applies to plain Terminal-view rows in both the TUI and
+    /// the Web dashboard; structured rows, rows without a recorded cause
+    /// (older data), and explicit Start / Restart actions are never gated.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Confirm before starting stopped Sessions",
+        widget = "toggle",
+        category = "Interaction",
+        web_tab = "idle-and-sleep",
+        summary = "Ask before a click, Enter or Tab starts a Session stopped manually or by idle timeout."
+    )]
+    pub confirm_start_stopped_sessions: bool,
 
     /// Hold an OS assertion preventing user-idle system sleep while any
     /// session is active. Released once every session has been idle past
@@ -2356,6 +2371,7 @@ impl Default for SessionConfig {
             confirm_delete: true,
             trash_retention_minutes: default_trash_retention_minutes(),
             auto_stop_idle_secs: default_auto_stop_idle_secs(),
+            confirm_start_stopped_sessions: true,
             prevent_sleep_when_active: false,
             prevent_sleep_idle_grace_minutes: default_prevent_sleep_idle_grace_minutes(),
             row_tag: RowTagMode::default(),
@@ -6082,6 +6098,11 @@ mod tests {
 
     /// Both duration validators bound their input, and every snooze preset the
     /// TUI dialog offers (1-6h, 24h, 1 week) passes the one behind the API.
+    #[test]
+    fn confirm_start_stopped_sessions_defaults_on() {
+        assert!(SessionConfig::default().confirm_start_stopped_sessions);
+    }
+
     #[test]
     fn duration_validators_bound_their_inputs() {
         assert_eq!(SessionConfig::default().snooze_duration_minutes, 30);

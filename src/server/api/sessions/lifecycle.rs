@@ -1716,6 +1716,7 @@ pub(crate) fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result
     // Even a row already presented as Stopped can own a live or pending worker.
     row.status = Status::Stopped;
     row.mark_idle_dormant();
+    row.stop_cause = Some(crate::session::StopCause::User);
     Ok(generation)
 }
 
@@ -2300,13 +2301,18 @@ async fn stop_with_commit(
                 .iter_mut()
                 .find(|row| row.id == commit_id)
                 .ok_or(LifecycleTargetError::Missing)?;
-            if !row.finish_lifecycle_status(
+            if !row.finish_lifecycle_status_with_cause(
                 LifecycleOperation::Stop,
                 generation,
                 if stopped {
                     Status::Stopped
                 } else {
                     Status::Error
+                },
+                if stopped {
+                    Some(crate::session::StopCause::User)
+                } else {
+                    None
                 },
             ) {
                 return Err(LifecycleTargetError::Busy.into());

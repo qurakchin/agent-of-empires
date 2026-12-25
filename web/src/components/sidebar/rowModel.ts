@@ -1,5 +1,5 @@
 import type { SessionResponse, SessionStatus, SubagentSummary, Workspace } from "../../lib/types";
-import { getStatusTextClass, isSessionActive } from "../../lib/session";
+import { getStatusTextClass, isSessionActive, stopCauseOf } from "../../lib/session";
 import { workspaceAttentionCount, workspaceLabel, workspaceWaitingCount } from "../../lib/sidebarSort";
 import {
   effectiveArchivedOf,
@@ -131,6 +131,24 @@ export function deriveRowModel(
   // The same Session `bestSession` takes its Error status from.
   const errorSession = status === "Error" ? sessions.find((s) => s.status === "Error") : undefined;
   const sourceLink = sessions.map(suggestionSourceLink).find((link) => link != null) ?? null;
+  const navigationSession = runningSession ?? firstSession;
+  // A recorded stop cause shows the quiet marker only on a plain Stopped row that is
+  // visible (not archived or snoozed, matching the TUI prefix priority), and feeds the
+  // glyph tooltip for structured rows' existing dormant/Stopped visuals too.
+  const navigationCause = navigationSession?.stop_cause ?? null;
+  const stopCauseDetail =
+    (navigationCause === "user" || navigationCause === "idle_timeout") &&
+    (navigationSession?.status === "Stopped" || navigationSession?.dormant)
+      ? navigationCause
+      : null;
+  const stopCause =
+    stopCauseDetail &&
+    !effectiveArchived &&
+    effectiveSnoozedUntil == null &&
+    navigationSession != null &&
+    stopCauseOf(navigationSession) === stopCauseDetail
+      ? stopCauseDetail
+      : null;
   return {
     ...best,
     lastError: errorSession?.last_error ?? null,
@@ -138,7 +156,9 @@ export function deriveRowModel(
     firstSession,
     subagentGroups: rowSubagentGroups(workspace),
     runningSession,
-    navigationSession: runningSession ?? firstSession,
+    navigationSession,
+    stopCause,
+    stopCauseDetail,
     sourceLink,
     actionTargets: resolveActionTargets(sessions, optimistic),
     sessionCount: sessions.length,

@@ -12,7 +12,7 @@ import {
 import { MoreHorizontal, Pin } from "lucide-react";
 import type { Workspace } from "../../lib/types";
 import { renameSession, type SessionMutation } from "../../lib/api";
-import { isFreshIdle, isSessionActive } from "../../lib/session";
+import { isFreshIdle, isSessionActive, STOP_CAUSE_TEXT } from "../../lib/session";
 import { useIdleDecayWindowMs } from "../../lib/idleDecay";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
@@ -283,6 +283,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                   // and Error already say it in the glyph's meaning, so only other attention adds a line.
                   [
                     errorLine,
+                    model.stopCauseDetail ? STOP_CAUSE_TEXT[model.stopCauseDetail].label : null,
                     // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
                     // and the reason still has to show.
                     model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
@@ -334,7 +335,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             )}
             <div className="min-w-0 flex-1">
               <span
-                className={`flex items-center gap-1.5 text-[17px] md:text-body ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
+                className={`flex items-center gap-1.5 text-[17px] md:text-body ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed || model.stopCause ? "italic" : ""}`}
               >
                 {!compact && model.effectivePinned && (
                   <Tooltip text={meaningText(MARK_MEANING.pinned)}>

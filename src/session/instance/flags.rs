@@ -178,6 +178,8 @@ impl Instance {
         self.ignored_at = None;
         self.snoozed_until = None;
         self.idle_dormant_since = None;
+        // `stop_cause` is presentation metadata tied to the last stop, not a
+        // wake/sink state; it survives touch and is cleared by a launch commit.
     }
 
     /// Stamp recency after input reached a live pane. Callers stamp after releasing the lock
@@ -189,6 +191,25 @@ impl Instance {
             self.last_accessed_at = Some(Timestamp::now());
         }
     }
+
+    /// Authoritative boundary between `idle_dormant_since` and `stop_cause`:
+    ///
+    /// - `idle_dormant_since` is a runtime respawn-suppression switch for
+    ///   structured workers. It is set by deliberate structured Stops and by
+    ///   the idle reaper, and cleared by every interaction/wake path
+    ///   (`touch_last_accessed`, `unarchive`, launch, resume after retirement).
+    ///   Wake decisions (`session_service`, `api/acp/prompt`) key off it.
+    /// - `stop_cause` is pure presentation metadata recording why the last stop
+    ///   happened. It is written only by the stop commit (`User` for a manual
+    ///   Stop, `IdleTimeout` for either idle reaper) and cleared only by a
+    ///   launch commit (`commit_lifecycle_launch`,
+    ///   `resume_structured_after_retirement`). Touch, unarchive, trash and
+    ///   restore preserve it; while `status != Stopped` it is invisible.
+    ///
+    /// `kill_clean_in` and `stop_all_tmux_sessions_locked` intentionally record
+    /// no cause: they are internal teardown (quiesce-before-move / archive),
+    /// not a user Stop or idle timeout, so their Stopped rows behave like older
+    /// rows without a cause (no marker, no start confirmation).
 
     /// Whether this session's structured view worker was auto-stopped for
     /// inactivity and should not be respawned by the reconciler until the
@@ -304,6 +325,24 @@ impl Instance {
         self.is_idle_dormant() && self.status != Status::Stopped
     }
 
+    /// Single source for BOTH the sidebar stop-cause marker and the implicit
+    /// start-confirmation gate (the UI additionally checks
+    /// `session.confirm_start_stopped_sessions`). Requires:
+    /// - `status == Stopped` (leaving Stopped hides it automatically),
+    /// - a recorded `stop_cause` (older rows and excluded teardown paths stay
+    ///   as before),
+    /// - a plain Terminal-view row (`!is_structured()`; structured rows keep
+    ///   their existing dormant/Stopped visuals and never gate implicit start),
+    /// - a startable row (`ensure_startable`: archived/trashed are refused;
+    ///   snooze does not block).
+    /// The web dashboard mirrors this predicate over `SessionResponse`.
+    pub fn stop_cause_marker_visible(&self) -> bool {
+        self.status == Status::Stopped
+            && self.stop_cause.is_some()
+            && !self.is_structured()
+            && self.ensure_startable().is_ok()
+    }
+
     /// Mark the session archived. Archived sessions sink below the active rows
     /// and render in italic+dim style, but remain visible. Archive suppresses
     /// the attention signal rather than the signal clearing archive:
@@ -345,6 +384,8 @@ impl Instance {
     pub fn unarchive(&mut self) {
         self.archived_at = None;
         self.idle_dormant_since = None;
+        // Deliberately keep `stop_cause`: unarchiving does not undo the stop
+        // that produced it (see the boundary note above).
     }
 
     pub fn is_archived(&self) -> bool {
@@ -481,7 +522,7 @@ impl Instance {
 
     /// Temporarily defer this session for `minutes`; sets `snoozed_until`
     /// to `Timestamp::now() + minutes`. Behaves like a timed archive: the row
-    /// sinks to tier 99, renders italic+dim with a `z ` prefix, and shows
+    /// sinks to tier 99, renders italic+dim with its `◔` logo, and shows
     /// remaining time in the age column. When the timestamp expires the
     /// row rejoins the active rows automatically (next render
     /// tick); no timer task needed. Resolution of `minutes` happens at
@@ -684,6 +725,41 @@ mod tests {
 
     fn inst() -> Instance {
         Instance::new("test", "/tmp/test")
+    }
+
+    #[test]
+    fn stop_cause_marker_requires_startable_plain_stopped_row() {
+        let mut inst = inst();
+        inst.status = Status::Stopped;
+        inst.stop_cause = Some(crate::session::StopCause::User);
+        assert!(inst.stop_cause_marker_visible());
+
+        // Older rows without a cause stay unmarked and ungated.
+        inst.stop_cause = None;
+        assert!(!inst.stop_cause_marker_visible());
+        inst.stop_cause = Some(crate::session::StopCause::IdleTimeout);
+        assert!(inst.stop_cause_marker_visible());
+
+        // Leaving Stopped hides the marker automatically.
+        inst.status = Status::Idle;
+        assert!(!inst.stop_cause_marker_visible());
+        inst.status = Status::Stopped;
+
+        // Structured rows keep their existing visuals and never show this mark.
+        inst.view = crate::session::View::Structured;
+        assert!(!inst.stop_cause_marker_visible());
+        inst.view = crate::session::View::Terminal;
+        assert!(inst.stop_cause_marker_visible());
+
+        // Archived and trashed rows are not startable; snoozed rows are.
+        inst.snoozed_until = Some(Timestamp::now() + crate::time::Duration::minutes(10));
+        assert!(inst.stop_cause_marker_visible());
+        inst.archive();
+        inst.status = Status::Stopped;
+        assert!(!inst.stop_cause_marker_visible());
+        inst.archived_at = None;
+        inst.trashed_at = Some(Timestamp::now());
+        assert!(!inst.stop_cause_marker_visible());
     }
 
     #[test]

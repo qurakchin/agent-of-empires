@@ -134,6 +134,7 @@ pub(super) fn session_response_from_instance_with_plan(
         lifecycle_generation: inst.lifecycle_generation,
         dormant: inst.is_shown_dormant(),
         idle_dormant_since: inst.idle_dormant_since.map(|t| t.to_rfc3339()),
+        stop_cause: inst.stop_cause.map(|cause| cause.wire_str().to_string()),
         pane_dead_observed: inst.pane_dead_observed,
         yolo_mode: inst.yolo_mode,
         created_at: row.created_at.to_rfc3339(),

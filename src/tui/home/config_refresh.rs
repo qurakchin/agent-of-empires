@@ -87,6 +87,7 @@ impl HomeView {
         self.row_tag_mode = config.session.row_tag;
         self.show_activity_age = config.session.show_activity_age;
         self.show_structured_badge = config.session.show_structured_badge;
+        self.confirm_start_stopped_sessions = config.session.confirm_start_stopped_sessions;
         let hide_snoozed_changed =
             self.hide_snoozed_with_stopped != config.session.hide_snoozed_with_stopped;
         self.hide_snoozed_with_stopped = config.session.hide_snoozed_with_stopped;

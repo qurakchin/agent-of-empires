@@ -9,7 +9,8 @@ use super::bindings::{self, ActionId};
 use super::plugin_pages::{PageIntent, PageKey, PAGE_ENDED};
 use super::{
     live_send, DragKind, HomeView, InfoSelection, NamespaceIntent, PendingExtensionDecision,
-    PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
+    PendingExtensionOffer, PendingStartConfirm, PermissionResponseTarget, PreviewSelection,
+    TerminalMode, ViewMode,
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::repo_config;
@@ -675,12 +676,14 @@ impl HomeView {
         self.pending_snooze_session = None;
         self.diff_view = None;
         self.pending_stop_session = None;
+        self.pending_start_session_confirm = None;
         self.pending_stop_auxiliary = None;
-        if self
-            .confirm_dialog
-            .as_ref()
-            .is_some_and(|dialog| matches!(dialog.action(), "stop_auxiliary" | "stop_session"))
-        {
+        if self.confirm_dialog.as_ref().is_some_and(|dialog| {
+            matches!(
+                dialog.action(),
+                "stop_auxiliary" | "stop_session" | "confirm_start_session"
+            )
+        }) {
             self.confirm_dialog = None;
         }
         if self
@@ -1635,6 +1638,23 @@ impl HomeView {
                 None
             }
             "stop_session" => self.pending_stop_session.take().map(Action::StopSession),
+            "confirm_start_session" => {
+                let pending = self.pending_start_session_confirm.take()?;
+                let inst = self.get_instance(&pending.session_id)?;
+                if inst.is_trashed() || matches!(inst.status, Status::Creating | Status::Deleting) {
+                    return None;
+                }
+                // The prompt pinned one stop. If a launch or another stop moved the
+                // Session on while it was open, the gated condition no longer holds
+                // and the confirmed gesture runs as the direct action; the Daemon's
+                // reservation check arbitrates any remaining race.
+                let moved_on = inst.lifecycle_generation != pending.generation
+                    || !inst.stop_cause_marker_visible();
+                if moved_on {
+                    self.flash_status("Session changed; continuing");
+                }
+                Some(pending.action)
+            }
             "copy_undelivered_prompt" => {
                 if let Some(text) = self.undelivered_prompt.take() {
                     crate::tui::clipboard::copy_to_clipboard(&text);
@@ -2080,6 +2100,7 @@ impl HomeView {
                         self.confirm_dialog = None;
                         self.pending_indeterminate_resolution = None;
                         self.pending_stop_session = None;
+                        self.pending_start_session_confirm = None;
                         self.pending_stop_auxiliary = None;
                         self.pending_legacy_tool_preparation = None;
                         self.pending_force_remove_session = None;
@@ -3093,6 +3114,7 @@ impl HomeView {
                     self.confirm_dialog = None;
                     self.pending_indeterminate_resolution = None;
                     self.pending_stop_session = None;
+                    self.pending_start_session_confirm = None;
                     self.pending_stop_auxiliary = None;
                     self.pending_legacy_tool_preparation = None;
                     self.pending_force_remove_session = None;
@@ -5284,8 +5306,8 @@ impl HomeView {
             // A structured agent pane is refused by Tab before this helper; its
             // auxiliary terminal/tool views still have daemon-owned tmux targets.
         }
-        match self.view_mode {
-            ViewMode::Structured => Some(Action::AttachSession(id)),
+        let action = match self.view_mode {
+            ViewMode::Structured => Action::AttachSession(id.clone()),
             ViewMode::Terminal => {
                 let terminal_mode = if let Some(inst) = self.get_instance(&id) {
                     if inst.is_sandboxed() {
@@ -5296,10 +5318,13 @@ impl HomeView {
                 } else {
                     TerminalMode::Host
                 };
-                Some(Action::AttachTerminal(id, terminal_mode))
+                Action::AttachTerminal(id.clone(), terminal_mode)
             }
-            ViewMode::Tool(ref tool_name) => Some(Action::AttachToolSession(id, tool_name.clone())),
-        }
+            ViewMode::Tool(ref tool_name) => {
+                Action::AttachToolSession(id.clone(), tool_name.clone())
+            }
+        };
+        self.gate_stopped_session_start(&id, action)
     }
 
     pub(super) fn update_selected(&mut self) {
@@ -7701,7 +7726,44 @@ impl HomeView {
             ViewMode::Terminal => self.paired_terminal_target(inst),
             ViewMode::Tool(name) => live_send::LiveSendTarget::Tool(name.clone()),
         };
-        Some(Action::EnterLiveSend(id))
+        self.gate_stopped_session_start(&id, Action::EnterLiveSend(id.clone()))
+    }
+
+    /// Gate an implicit activation that would revive a Session whose last stop
+    /// recorded a cause (manual Stop or idle timeout). Returns the action to
+    /// dispatch now; when gated, opens the neutral confirm and returns `None`.
+    /// Structured rows, rows without a cause (older data), archived/trashed
+    /// rows, and the setting being off pass straight through.
+    fn gate_stopped_session_start(&mut self, id: &str, action: Action) -> Option<Action> {
+        if !self.confirm_start_stopped_sessions {
+            return Some(action);
+        }
+        let Some(inst) = self.get_instance(id) else {
+            return Some(action);
+        };
+        if !inst.stop_cause_marker_visible() {
+            return Some(action);
+        }
+        let Some(cause) = inst.stop_cause else {
+            return Some(action);
+        };
+        let generation = inst.lifecycle_generation;
+        let message = format!(
+            "Session '{}' was {}.\n\nStart it now?",
+            inst.title,
+            cause.label().to_lowercase()
+        );
+        self.pending_start_session_confirm = Some(PendingStartConfirm {
+            session_id: id.to_string(),
+            generation,
+            action: action.clone(),
+        });
+        self.confirm_dialog = Some(
+            ConfirmDialog::new("Start Session", &message, "confirm_start_session")
+                .neutral()
+                .buttons("Start", "Cancel"),
+        );
+        None
     }
 
     /// Whether `id` is a structured session with the native structured view on

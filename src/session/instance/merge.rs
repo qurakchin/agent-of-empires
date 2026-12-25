@@ -796,9 +796,22 @@ mod tests {
             plugin: "agent-of-empires.claude".into(),
             command: "claude".into(),
         });
+        // The launch-owned whitelist never copies a stop cause in either direction.
+        live.stop_cause = Some(crate::session::StopCause::IdleTimeout);
+        disk.stop_cause = Some(crate::session::StopCause::User);
         live.merge_post_start(&disk);
         assert_eq!(live.lifecycle_generation, 8);
         assert_eq!(live.status, Status::Stopped);
+        assert_eq!(
+            live.stop_cause,
+            Some(crate::session::StopCause::IdleTimeout)
+        );
+        disk.stop_cause = None;
+        live.merge_post_start(&disk);
+        assert_eq!(
+            live.stop_cause,
+            Some(crate::session::StopCause::IdleTimeout)
+        );
         assert_eq!(
             (live.idle_entered_at, live.last_error.as_deref()),
             (None, None)

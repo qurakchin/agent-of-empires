@@ -197,8 +197,10 @@ fn should_auto_stop(
 fn set_dormant(inst: &mut Instance, dormant: bool) {
     if dormant {
         inst.mark_idle_dormant();
+        inst.stop_cause = Some(crate::session::StopCause::IdleTimeout);
     } else {
         inst.idle_dormant_since = None;
+        inst.stop_cause = None;
     }
 }
 
@@ -354,6 +356,21 @@ mod tests {
     use crate::acp::state::{SessionUsage, ToolCall, UsageCost};
     use crate::acp::Event;
     use crate::time::Timestamp;
+
+    #[test]
+    fn set_dormant_records_and_clears_idle_timeout_stop_cause() {
+        let mut inst = crate::session::Instance::new("idle-dormant", "/tmp/idle");
+        inst.status = crate::session::Status::Idle;
+        set_dormant(&mut inst, true);
+        assert!(inst.is_shown_dormant());
+        assert_eq!(
+            inst.stop_cause,
+            Some(crate::session::StopCause::IdleTimeout)
+        );
+        set_dormant(&mut inst, false);
+        assert!(!inst.is_idle_dormant());
+        assert_eq!(inst.stop_cause, None);
+    }
 
     /// A prompt resuming a long-quiet session has no newer event until its
     /// worker is ready, so neither the start nor a fresh epoch reads as idle,

@@ -91,6 +91,7 @@ pub(super) async fn reap_idle_sessions(
             let req = crate::session::stop::StopRequest {
                 session_id: cand.session_id.clone(),
                 instance,
+                cause: crate::session::StopCause::IdleTimeout,
             };
             let result =
                 tokio::task::spawn_blocking(move || crate::session::stop::perform_stop(&req)).await;

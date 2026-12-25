@@ -14,8 +14,8 @@ use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
     ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
-    ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD,
+    ICON_PLUGIN_PAGE, ICON_SNOOZED, ICON_STOPPED, ICON_STOP_CAUSE, ICON_SUGGESTED, ICON_TERMINAL,
+    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
@@ -523,17 +523,34 @@ enum SunkRow {
 /// The archive/trash, snooze and urgent overlays every view mode paints on top of its
 /// [`RowSeed`], plus the matching title prefix. `sunk` says how this view resolves a sunk
 /// row; see [`SunkRow`].
+///
+/// Returns `(icon, title, icon_style, title_style, title_prefix)`. The leading icon and
+/// any title prefix keep the row's muted foreground but never inherit its italic/dim
+/// modifiers.
 fn decorate_row(
     inst: &crate::session::Instance,
     seed: RowSeed,
     sunk: SunkRow,
     theme: &Theme,
-) -> (&'static str, std::borrow::Cow<'static, str>, Style) {
+) -> (
+    &'static str,
+    std::borrow::Cow<'static, str>,
+    Style,
+    Style,
+    &'static str,
+) {
     use ratatui::style::Modifier;
     use std::borrow::Cow;
 
     let mut icon = seed.icon;
-    let mut style = Style::default().fg(seed.color).add_modifier(seed.modifier);
+    let mut icon_style = Style::default().fg(seed.color).add_modifier(seed.modifier);
+    let mut title_style = icon_style;
+    let mut prefix = "";
+
+    let quiet_icon = Style::default().fg(theme.dimmed);
+    let quiet_dim_text = quiet_icon
+        .add_modifier(Modifier::ITALIC)
+        .add_modifier(Modifier::DIM);
 
     let (sunk_icon, punches_through) = match sunk {
         SunkRow::AgentStatus(resting) => (
@@ -543,39 +560,50 @@ fn decorate_row(
         SunkRow::Pane => (ICON_STOPPED, false),
     };
     if (inst.is_archived() || inst.is_trashed()) && !punches_through {
-        // Archived and trashed rows render one uniform muted glyph whatever the pane
-        // status was: the pane is dead, so painting it would mislead. The section header
-        // is the textual cue, so this is a dim color with no italic modifier.
+        // Archived and trashed rows render one uniform glyph whatever the pane status
+        // was: the pane is dead, so painting it would mislead. The section header is
+        // the textual cue, so only the title dims; the icon keeps the muted stop color.
         icon = sunk_icon;
-        style = Style::default().fg(theme.dimmed);
-    } else if inst.is_snoozed() || inst.is_ignored() {
+        icon_style = quiet_icon;
+        title_style = Style::default().fg(theme.dimmed);
+    } else if inst.is_snoozed() {
+        // Snoozed rows share the dim italic treatment with ignored rows, but keep their
+        // own quiet logo so they never read as a plain stop.
+        icon = ICON_SNOOZED;
+        icon_style = quiet_icon;
+        title_style = quiet_dim_text;
+    } else if inst.is_ignored() {
         // Ignored rows stay present and live, unlike archive and trash.
         icon = sunk_icon;
-        style = Style::default()
-            .fg(theme.dimmed)
-            .add_modifier(Modifier::ITALIC)
-            .add_modifier(Modifier::DIM);
+        icon_style = quiet_icon;
+        title_style = quiet_dim_text;
+        prefix = "i ";
     } else if inst.is_urgent() {
-        style = Style::default()
+        let style = Style::default()
             .fg(theme.error)
             .add_modifier(Modifier::BOLD)
             .add_modifier(Modifier::RAPID_BLINK);
+        icon_style = style;
+        title_style = style;
+        prefix = "! ";
+    } else if inst.stop_cause_marker_visible() {
+        // A plain Stopped row whose last stop was a manual Stop or idle timeout reads
+        // like snooze (dim + italic) but swaps the logo so the two stay distinct without
+        // a title prefix either way.
+        icon = ICON_STOP_CAUSE;
+        icon_style = quiet_icon;
+        title_style = quiet_dim_text;
     }
 
-    // Prefix priority: archive (none) > snooze (`z `) > ignore (`i `) > urgent (`! `).
-    let title_text = if inst.is_archived() || inst.is_trashed() {
+    // Prefix priority: archive (none) > snooze (logo only) > ignore (`i `) > urgent
+    // (`! `). Snooze and stop-cause rows carry their distinction in the leading logo.
+    let title_text = if prefix.is_empty() {
         Cow::Owned(inst.title.clone())
-    } else if inst.is_snoozed() {
-        Cow::Owned(format!("z {}", inst.title))
-    } else if inst.is_ignored() {
-        Cow::Owned(format!("i {}", inst.title))
-    } else if inst.is_urgent() {
-        Cow::Owned(format!("! {}", inst.title))
     } else {
-        Cow::Owned(inst.title.clone())
+        Cow::Owned(format!("{prefix}{}", inst.title))
     };
 
-    (icon, title_text, style)
+    (icon, title_text, icon_style, title_style, prefix)
 }
 
 /// Show canonical row errors and typed purge/trash failures on shelf placeholders.
@@ -2137,7 +2165,13 @@ impl HomeView {
 
         use std::borrow::Cow;
 
-        let (icon, text, style): (&str, Cow<str>, Style) = match item {
+        let (icon, text, mut icon_style, mut text_style, prefix): (
+            &str,
+            Cow<str>,
+            Style,
+            Style,
+            &str,
+        ) = match item {
             Item::Group {
                 path,
                 name,
@@ -2215,29 +2249,40 @@ impl HomeView {
                         .add_modifier(ratatui::style::Modifier::ITALIC)
                         .add_modifier(ratatui::style::Modifier::DIM);
                 }
-                (icon, text, style)
+                (icon, text, style, style, "")
             }
             // A provider that failed to refresh marks the row; its pane says why.
-            Item::Suggested { total, failed } => (
-                ICON_SUGGESTED,
-                Cow::Owned(if *failed {
-                    format!("Suggested ({total}) !")
-                } else {
-                    format!("Suggested ({total})")
-                }),
-                Style::default()
+            Item::Suggested { total, failed } => {
+                let style = Style::default()
                     .fg(if *failed { theme.error } else { theme.group })
-                    .bold(),
-            ),
-            Item::PluginPage { page, .. } => (
-                ICON_PLUGIN_PAGE,
-                Cow::Borrowed(page.title.as_str()),
-                Style::default().fg(if page.state == TerminalPageState::NeedsApproval {
-                    theme.dimmed
-                } else {
-                    theme.text
-                }),
-            ),
+                    .bold();
+                (
+                    ICON_SUGGESTED,
+                    Cow::Owned(if *failed {
+                        format!("Suggested ({total}) !")
+                    } else {
+                        format!("Suggested ({total})")
+                    }),
+                    style,
+                    style,
+                    "",
+                )
+            }
+            Item::PluginPage { page, .. } => {
+                let style =
+                    Style::default().fg(if page.state == TerminalPageState::NeedsApproval {
+                        theme.dimmed
+                    } else {
+                        theme.text
+                    });
+                (
+                    ICON_PLUGIN_PAGE,
+                    Cow::Borrowed(page.title.as_str()),
+                    style,
+                    style,
+                    "",
+                )
+            }
             Item::Session { id, .. } => {
                 if let Some(inst) = self.get_instance(id) {
                     // Each view mode contributes only the live-state glyph and color for
@@ -2345,11 +2390,8 @@ impl HomeView {
                     };
                     decorate_row(inst, seed, sunk, theme)
                 } else {
-                    (
-                        "?",
-                        Cow::Owned(id.clone()),
-                        Style::default().fg(theme.dimmed),
-                    )
+                    let style = Style::default().fg(theme.dimmed);
+                    ("?", Cow::Owned(id.clone()), style, style, "")
                 }
             }
         };
@@ -2376,12 +2418,9 @@ impl HomeView {
         // A search match highlights with weight only: recoloring to `theme.search` (amber
         // in most themes) turned a running match's spinner amber and read as "waiting"
         // (#3038 follow-up). Bolding the spinner and title keeps status honest.
-        let mut icon_style = style;
-        let mut text_style = if is_selected {
-            selected_row_style(style, theme)
-        } else {
-            style
-        };
+        if is_selected {
+            text_style = selected_row_style(text_style, theme);
+        }
         if matches!(item, Item::PluginPage { page, .. } if page.state != TerminalPageState::NeedsApproval)
         {
             icon_style = icon_style.fg(theme.accent);
@@ -2514,10 +2553,17 @@ impl HomeView {
         } else {
             title_width_for_column(text_width, room, tag_width, fixed_trailing)
         };
-        line_spans.push(Span::styled(
-            truncate_to_width(&text, title_width),
-            text_style,
-        ));
+        let title = truncate_to_width(&text, title_width);
+        if !prefix.is_empty() {
+            if let Some(rest) = title.strip_prefix(prefix) {
+                line_spans.push(Span::styled(prefix, icon_style));
+                line_spans.push(Span::styled(rest.to_string(), text_style));
+            } else {
+                line_spans.push(Span::styled(title, text_style));
+            }
+        } else {
+            line_spans.push(Span::styled(title, text_style));
+        }
         line_spans.extend(tag_span.filter(|_| keep_tag));
 
         let used_width: usize = line_spans.iter().map(|s| rendered_width(&s.content)).sum();

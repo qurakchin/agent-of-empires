@@ -145,6 +145,7 @@ pub use instance::{
 pub use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
 #[cfg(any(test, debug_assertions))]
 pub use move_journal::{record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION};
+pub use stop::StopCause;
 #[cfg(test)]
 pub(crate) use storage::observe_lock_contention_for_test;
 #[cfg(unix)]

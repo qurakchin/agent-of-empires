@@ -45,7 +45,9 @@ import {
   type FocusTerminalDetail,
 } from "../lib/terminalFocus";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
-import { isSessionActive } from "../lib/session";
+import { isSessionActive, stopCauseOf, STOP_CAUSE_TEXT } from "../lib/session";
+import { useConfirmStartStoppedSessions } from "../lib/confirmStartStopped";
+import { StartStoppedSessionDialog } from "./StartStoppedSessionDialog";
 import { publishLivePane } from "../lib/liveControl";
 import { SEND_TERMINAL_KEYS_EVENT, type SendTerminalKeysDetail } from "../lib/terminalKeys";
 import { LiveControlStrip } from "./LiveControlStrip";
@@ -99,6 +101,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // stays off fine-pointer devices now that this view also renders on desktop.
   const coarse = useIsCoarsePointer();
   const [ensureState, setEnsureState] = useState<"pending" | "ready" | "error">("pending");
+  const confirmStartStopped = useConfirmStartStoppedSessions();
+  // Answers are pinned to one stop (session + generation), so a later stop asks again.
+  const [confirmedStartKey, setConfirmedStartKey] = useState<string | null>(null);
+  const [dismissedStartKey, setDismissedStartKey] = useState<string | null>(null);
   const [ensureWarning, setEnsureWarning] = useState<string | null>(null);
   const [ensureError, setEnsureError] = useState<string | null>(null);
   // An archived or trashed session stays refused until unarchived or restored, so Retry is pointless.
@@ -112,6 +118,14 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const [wasErrored, setWasErrored] = useState(errored);
   if (errored !== wasErrored && (errored || session.status !== "Deleting")) setWasErrored(errored);
   const errorHeld = errored || (wasErrored && session.status === "Deleting");
+  // Opening a plain Stopped Session whose last stop recorded a cause asks before starting.
+  // Only implicit opens (row click, direct URL) come through here; pane-dead recovery,
+  // Retry, and explicit Start/Restart skip this gate.
+  const shelved = !!session.archived_at || !!session.trashed_at;
+  const stopCause = surface === "agent" && !readOnly && !shelved ? stopCauseOf(session) : null;
+  const startGateKey = `${session.id}:${session.lifecycle_generation}`;
+  const startImplicitlyBlocked = confirmStartStopped && stopCause != null && confirmedStartKey !== startGateKey;
+  const startPromptOpen = startImplicitlyBlocked && dismissedStartKey !== startGateKey;
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
   const receiveAgentClipboard = useCallback((text: string) => {
     const armed = clipboardArmRef.current;
@@ -521,14 +535,25 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       });
   }, [session.id, surface, terminalIndex]);
 
+  const confirmStart = useCallback(() => {
+    setDismissedStartKey(null);
+    setConfirmedStartKey(startGateKey);
+    void retryEnsure();
+  }, [startGateKey, retryEnsure]);
+  const cancelStart = useCallback(() => {
+    setDismissedStartKey(startGateKey);
+  }, [startGateKey]);
+
   // A refused ensure re-runs once the session is unarchived or restored.
-  const shelved = !!session.archived_at || !!session.trashed_at;
   useEffect(() => {
     const policy = policyRef.current;
     if (policy.readOnly || policy.errorHeld || startRef.current.awaitingStart) return;
+    // The user must confirm first; confirming calls retryEnsure directly.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (startImplicitlyBlocked) return;
     if (lastEnsuredSessionIdRef.current === policy.sessionId) return;
     void retryEnsure();
-  }, [session.id, shelved, readOnly, errorHeld, ensureAfterStart, awaitingStart, retryEnsure]);
+  }, [session.id, shelved, readOnly, errorHeld, ensureAfterStart, awaitingStart, retryEnsure, startImplicitlyBlocked]);
 
   // Drain a pending focus latch once the pane is mounted and shown.
   useEffect(() => {
@@ -590,6 +615,32 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, []);
 
   if (errorHeld) return <SessionErrorPanel session={session} readOnly={readOnly} />;
+
+  if (startImplicitlyBlocked && stopCause) {
+    return (
+      <div className="flex-1 flex flex-col bg-surface-950">
+        <div className="flex-1 flex flex-col items-center justify-center gap-2 px-4 text-center">
+          <span className="text-meta text-text-secondary">{STOP_CAUSE_TEXT[stopCause].label}.</span>
+          {!startPromptOpen && (
+            <>
+              <span className="text-xs text-text-dim">This session is stopped. Start it to resume.</span>
+              <button type="button" onClick={confirmStart} className={BUTTON_INLINE}>
+                Start Session
+              </button>
+            </>
+          )}
+        </div>
+        {startPromptOpen && (
+          <StartStoppedSessionDialog
+            sessionTitle={session.title}
+            stopCause={stopCause}
+            onConfirm={confirmStart}
+            onCancel={cancelStart}
+          />
+        )}
+      </div>
+    );
+  }
 
   if (!readOnly && ensureState === "pending") {
     return (

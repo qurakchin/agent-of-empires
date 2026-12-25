@@ -72,8 +72,8 @@ use super::structured_view::PromptDraft;
 
 use self::icons::{
     ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
-    ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
-    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
+    ICON_IDLE, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_SNOOZED, ICON_STOPPED, ICON_STOP_CAUSE,
+    ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
 };
 use self::preview::{
     InfoSelection, PreviewCache, PreviewInfoText, PreviewSelection, PreviewTextView, PreviewTimings,
@@ -333,6 +333,16 @@ pub(in crate::tui) struct ReadyNativeAttachment {
     pub intent: crate::tui::home::panes::PaneIntent,
 }
 
+/// An implicit activation waiting on the confirm dialog opened because the
+/// Session's last stop recorded a cause. `generation` pins the stop instance
+/// the prompt described; if it moved on before the answer, the confirmed
+/// gesture runs against the current state instead of asking again.
+pub(super) struct PendingStartConfirm {
+    pub(super) session_id: String,
+    pub(super) generation: u64,
+    pub(super) action: crate::tui::app::Action,
+}
+
 pub struct HomeView {
     pub(super) storages: HashMap<String, Storage>,
     pub(super) active_profile: Option<String>,
@@ -388,6 +398,9 @@ pub struct HomeView {
     pub(super) one_letter_profile_tags: bool,
     pub(super) show_activity_age: bool,
     pub(super) show_structured_badge: bool,
+    /// Confirm before an implicit click / Enter / Tab starts a Session whose
+    /// last stop recorded a cause.
+    pub(super) confirm_start_stopped_sessions: bool,
     /// Forward captured OSC 52 writes unless `[tmux] clipboard` is disabled.
     /// Tmux's own clipboard options cannot govern this in-process path.
     pub(super) agent_clipboard_forward: bool,
@@ -542,6 +555,7 @@ pub struct HomeView {
     /// next send for it is submitted or the row is gone or trashed.
     pub(super) send_drafts: HashMap<(String, live_send::LiveSendTarget), String>,
     pub(super) pending_stop_session: Option<String>,
+    pub(super) pending_start_session_confirm: Option<PendingStartConfirm>,
     /// Target captured when the auxiliary stop confirmation opens.
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,
     pending_legacy_tool_preparation: Option<panes::PendingLegacyToolPreparation>,

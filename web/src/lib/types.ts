@@ -33,6 +33,9 @@ export interface SessionSuggestion {
   source_url?: string | null;
 }
 
+/** Why a Session last stopped: a manual Stop or the idle reaper. */
+export type StopCause = "user" | "idle_timeout";
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
@@ -51,6 +54,8 @@ export interface SessionResponse {
   status: SessionStatus;
   /** Worker auto-stopped for inactivity (resumable), unlike a deliberate Stop. */
   dormant: boolean;
+  /** Why the Session last stopped; absent on older rows and when no stop recorded a cause. */
+  stop_cause?: StopCause | null;
   lifecycle_generation: number;
   lifecycle_reservation?: {
     op: "launch" | "capture" | "stop" | "purge" | "restore" | "trash";

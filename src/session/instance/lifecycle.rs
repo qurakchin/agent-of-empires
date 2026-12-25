@@ -251,6 +251,7 @@ impl Instance {
         };
         self.status = Status::Idle;
         self.idle_dormant_since = None;
+        self.stop_cause = None;
         self.set_idle_entry(None);
         self.last_error.clear();
         self.last_error_evidence = None;
@@ -300,6 +301,7 @@ impl Instance {
                 LaunchIndeterminateCause::OwnershipUnproven
             );
             stored.status = self.status;
+            stored.stop_cause = None;
             stored.set_idle_entry(self.idle_entered_at);
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
@@ -324,6 +326,7 @@ impl Instance {
         self.unproven_native_birth_generation = None;
         self.native_birth_checkpoint = None;
         self.first_launch_names_agent = false;
+        self.stop_cause = None;
         Ok(())
     }
 
@@ -630,6 +633,27 @@ impl Instance {
         true
     }
 
+    /// [`Self::finish_lifecycle_status`] that also commits the stop cause in the
+    /// same write. `cause` is recorded only for `Stopped`; any other terminal
+    /// status (notably `Error` after a failed stop) clears it.
+    pub fn finish_lifecycle_status_with_cause(
+        &mut self,
+        operation: LifecycleOperation,
+        generation: u64,
+        status: Status,
+        cause: Option<StopCause>,
+    ) -> bool {
+        if !self.finish_lifecycle_status(operation, generation, status) {
+            return false;
+        }
+        self.stop_cause = if status == Status::Stopped {
+            cause
+        } else {
+            None
+        };
+        true
+    }
+
     pub(super) fn commit_lifecycle_status(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -646,6 +670,36 @@ impl Instance {
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
         self.lifecycle_reservation = None;
         self.status = status;
+        if status != Status::Idle {
+            self.set_idle_entry(None);
+        }
+        Ok(())
+    }
+
+    /// [`Self::commit_lifecycle_status`] that persists `cause` together with
+    /// `status` in one `storage.update`. See `finish_lifecycle_status_with_cause`.
+    pub(crate) fn commit_lifecycle_status_with_cause(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        operation: LifecycleOperation,
+        generation: u64,
+        status: Status,
+        cause: Option<StopCause>,
+    ) -> Result<()> {
+        let committed = storage.update(|instances, _groups| {
+            let Some(stored) = instances.iter_mut().find(|instance| instance.id == self.id) else {
+                return Ok(false);
+            };
+            Ok(stored.finish_lifecycle_status_with_cause(operation, generation, status, cause))
+        })?;
+        anyhow::ensure!(committed, LifecycleReservationError::Superseded);
+        self.lifecycle_reservation = None;
+        self.status = status;
+        self.stop_cause = if status == Status::Stopped {
+            cause
+        } else {
+            None
+        };
         if status != Status::Idle {
             self.set_idle_entry(None);
         }

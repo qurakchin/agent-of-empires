@@ -306,6 +306,9 @@ pub(crate) fn instance() -> Value {
             .unwrap()
             .extend(part.as_object().unwrap().clone());
     }
+    row.as_object_mut()
+        .unwrap()
+        .insert("stop_cause".to_owned(), json!("user"));
     row.as_object_mut().unwrap().insert(
         "pending_attach_move".to_owned(),
         json!({

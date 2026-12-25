@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Archive, ExternalLink, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
+import { Archive, ExternalLink, Hourglass, Pencil, Sparkles, WrenchOff } from "lucide-react";
 import type { ContextResumeAvailability, SessionResponse, SubagentSummary, Workspace } from "../../lib/types";
 import { useHasDraftForSessions } from "../../lib/acpDrafts";
 import { useQueuedCounts } from "../../hooks/useAcpQueueCount";
@@ -7,6 +7,7 @@ import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { sessionRecordLinks } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { summarizeRateLimits } from "../../lib/rateLimitSummary";
+import { STOP_CAUSE_TEXT } from "../../lib/session";
 import { computeSessionRowTag, useSessionRowTagMode } from "../../lib/sessionRowTag";
 import { FoldChevron } from "../icons";
 import { PluginRowLine } from "../plugin/PluginSlots";
@@ -77,7 +78,7 @@ function WakeupCountdown({ wakeAt, reason }: { wakeAt: string; reason: string | 
       label={`Scheduled wakeup ${label}`}
       className={`${CHIP} gap-0.5 border-sky-700/40 bg-sky-950/30 font-medium text-sky-300`}
     >
-      <span aria-hidden="true">⏰</span>
+      <span aria-hidden="true" className="not-italic">⏰</span>
       {label}
     </Chip>
   );
@@ -98,7 +99,7 @@ function RateLimitBadge({ sessions }: { sessions: SessionResponse[] }) {
       label={title}
       className={`${CHIP} gap-0.5 border-orange-700/40 bg-orange-950/30 font-mono font-medium text-orange-300`}
     >
-      <Hourglass className="h-3 w-3" />
+      <Hourglass className="h-3 w-3 not-italic" />
       {rateLimited.count > 1 && <span className="tabular-nums">{rateLimited.count}</span>}
       {resetLabel && <span>{resetLabel}</span>}
     </Chip>
@@ -123,7 +124,7 @@ function QueuedChip({ sessions, counts, total }: { sessions: SessionResponse[]; 
 
 /** Badges after the row label; hidden in the compact rail. */
 export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; model: RowModel }) {
-  const { firstSession: first, effectiveArchived, effectiveSnoozedUntil } = model;
+  const { firstSession: first, effectiveArchived, effectiveSnoozedUntil, stopCause } = model;
   const pluginEntries = usePluginUiEntries();
   const sourceLink =
     model.sourceLink && !sessionRecordLinks(pluginEntries, first?.id).some((link) => link.url === model.sourceLink?.url)
@@ -164,13 +165,13 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           onClick={(e) => e.stopPropagation()}
           className={`${CHIP} gap-0.5 border-sky-700/40 bg-sky-950/30 font-medium text-sky-300 hover:bg-sky-900/50 max-md:hidden`}
         >
-          <ExternalLink aria-hidden="true" className="h-3 w-3" />
+          <ExternalLink aria-hidden="true" className="h-3 w-3 not-italic" />
           <span className="hidden sm:inline">{sourceLink.provider}</span>
         </a>
       )}
       {hasDraft && (
         <span title="Unsent draft" aria-label="Unsent draft" className="inline-flex shrink-0">
-          <Pencil className="h-3 w-3 text-amber-400/90" />
+          <Pencil className="h-3 w-3 not-italic text-amber-400/90" />
         </span>
       )}
       {queuedCount > 0 && <QueuedChip sessions={workspace.sessions} counts={queuedCounts} total={queuedCount} />}
@@ -178,13 +179,13 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
       {workspace.sessions.some((s) => s.created_without_setup) && (
         // Visually hidden text, not aria-label: a generic span can't be named.
         <span title="Created without setup" className={`${CHIP} ${MUTED}`}>
-          <WrenchOff aria-hidden="true" className="h-3 w-3" />
+          <WrenchOff aria-hidden="true" className="h-3 w-3 not-italic" />
           <span className="sr-only">Created without setup</span>
         </span>
       )}
       {effectiveArchived && (
         <Chip title="Archived" label="Archived" className={`${CHIP} gap-0.5 ${MUTED}`}>
-          <Archive className="h-3 w-3" />
+          <Archive className="h-3 w-3 not-italic" />
           <span className="hidden sm:inline">archived</span>
         </Chip>
       )}
@@ -194,8 +195,18 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           label="Snoozed"
           className={`${CHIP} gap-0.5 ${MUTED}`}
         >
-          <Moon className="h-3 w-3" />
+          <span aria-hidden="true" className="not-italic">◔</span>
           <span>{formatSnoozeRemainingShort(effectiveSnoozedUntil)}</span>
+        </Chip>
+      )}
+      {stopCause && (
+        <Chip
+          title={`${STOP_CAUSE_TEXT[stopCause].label} \u2014 click to confirm before starting`}
+          label={STOP_CAUSE_TEXT[stopCause].label}
+          className={`${CHIP} gap-0.5 ${MUTED}`}
+        >
+          <span aria-hidden="true" className="not-italic">▪</span>
+          <span>{STOP_CAUSE_TEXT[stopCause].short}</span>
         </Chip>
       )}
       <ContextResumeBadge
@@ -228,7 +239,7 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           label="Will auto-name"
           className={`${CHIP} gap-0.5 ${MUTED}`}
         >
-          <Sparkles className="h-3 w-3" />
+          <Sparkles className="h-3 w-3 not-italic" />
           <span className="hidden sm:inline">Auto-name</span>
         </Chip>
       )}
@@ -245,7 +256,7 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           label={`Monitoring${first.monitor_description ? ` ${first.monitor_description}` : ""}`}
           className={`${CHIP} gap-0.5 border-violet-700/40 bg-violet-950/30 font-medium text-violet-300`}
         >
-          <span aria-hidden="true">👁</span>
+          <span aria-hidden="true" className="not-italic">👁</span>
           monitoring
         </Chip>
       )}
@@ -279,7 +290,7 @@ export function GroupExpandToggle({
       title={expanded ? "Collapse sessions" : `Show ${count} sessions`}
       className={`${CHIP} gap-0.5 ${MUTED} shrink-0 cursor-pointer hover:text-text-primary hover:bg-surface-700/50`}
     >
-      <FoldChevron className={`h-3 w-3 transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
+      <FoldChevron className={`h-3 w-3 not-italic transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
       {count}
     </button>
   );

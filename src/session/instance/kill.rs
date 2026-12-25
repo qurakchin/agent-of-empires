@@ -336,6 +336,9 @@ impl Instance {
         })
     }
 
+    /// Internal quiesce-before-move teardown. Deliberately commits Stopped
+    /// WITHOUT a `stop_cause`: this is neither a user Stop nor an idle timeout,
+    /// so the resulting row keeps the old no-marker / no-confirm behavior.
     pub(crate) fn kill_clean_in(&self, storage: &dyn crate::session::SessionStore) -> Result<u64> {
         storage.check_available()?;
         let _lifecycle_lock = storage
@@ -453,6 +456,8 @@ impl Instance {
 
     /// [`Self::kill_all_tmux_sessions`] for a caller already holding this instance's lifecycle
     /// lock, so it can commit its next state (an archive) before a peer launch or send gets in.
+    /// Deliberately records NO `stop_cause` (internal archive/move teardown, not a
+    /// user Stop or idle timeout).
     pub(crate) fn stop_all_tmux_sessions_locked(&self, storage: &crate::session::storage::Storage) {
         let mut lifecycle = match storage.load().and_then(|rows| {
             rows.into_iter()
@@ -630,8 +635,10 @@ impl Instance {
     }
 
     /// Stop the session and its sandbox container under the same lifecycle
-    /// lock used by launch/restart.
-    pub fn stop(&self) -> Result<()> {
+    /// lock used by launch/restart. `cause` is committed together with
+    /// `Stopped` in the success commit; a failed stop commits `Error` with no
+    /// cause, so a stale marker never outlives the stop it describes.
+    pub fn stop(&self, cause: StopCause) -> Result<()> {
         let profile = self.effective_profile();
         let storage = crate::session::storage::Storage::new(&profile, self.resolve_file_watch())
             .context("failed to open lifecycle lock storage")?;
@@ -665,22 +672,24 @@ impl Instance {
         })();
         match teardown {
             Ok(()) => {
-                lifecycle.commit_lifecycle_status(
+                lifecycle.commit_lifecycle_status_with_cause(
                     &storage,
                     LifecycleOperation::Stop,
                     generation,
                     Status::Stopped,
+                    Some(cause),
                 )?;
 
                 crate::hooks::cleanup_hook_status_dir(&self.id);
                 Ok(())
             }
             Err(error) => {
-                if let Err(commit_error) = lifecycle.commit_lifecycle_status(
+                if let Err(commit_error) = lifecycle.commit_lifecycle_status_with_cause(
                     &storage,
                     LifecycleOperation::Stop,
                     generation,
                     Status::Error,
+                    None,
                 ) {
                     tracing::warn!(target: "session.lifecycle", session = %self.id, error = %commit_error,
                         "failed to persist Error after stop failure"
@@ -1306,7 +1315,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            let result = instance.stop();
+            let result = instance.stop(StopCause::User);
             if conflict {
                 assert!(result.is_err());
                 assert!(
@@ -1395,7 +1404,7 @@ mod tests {
                 Some(published),
                 "{tool}"
             );
-            inst.stop()
+            inst.stop(StopCause::User)
                 .unwrap_or_else(|error| panic!("{tool}: {error}"));
             let disk = storage.load().unwrap();
             assert_eq!(
@@ -1485,7 +1494,7 @@ mod tests {
             .unwrap();
         crate::hooks::write_session_id_via_guard(&inst.id, sid, Some(&launch)).unwrap();
         assert!(sidecar.exists());
-        assert!(inst.stop().is_err());
+        assert!(inst.stop(StopCause::User).is_err());
         assert!(sidecar.exists(), "stop must retain recovery evidence");
         assert_eq!(
             storage.load().unwrap()[0].resume_intent,

@@ -51,13 +51,34 @@ impl<'a> CachedPreview<'a> {
 pub fn agent_info_height(instance: &Instance) -> u16 {
     let base: u16 = 4; // profile+tool / path / status / id
     let sandbox_lines: u16 = if instance.is_sandboxed() { 1 } else { 0 };
+    let stop_lines: u16 = if agent_info_stop_cause(instance).is_some() {
+        1
+    } else {
+        0
+    };
     if let Some(wt) = instance.worktree_info.as_ref() {
         // blank + header + branch + main (+ optional base)
         let base_branch_line: u16 = if wt.base_branch.is_some() { 1 } else { 0 };
-        base + sandbox_lines + 4 + base_branch_line
+        base + sandbox_lines + stop_lines + 4 + base_branch_line
     } else {
-        base + sandbox_lines
+        base + sandbox_lines + stop_lines
     }
+}
+
+/// The stop cause the Agent-view info header shows as `Last stop:` under
+/// Status (plain Stopped rows and structured dormant rows); shared by the line
+/// builder and height so layout never drifts.
+fn agent_info_stop_cause(instance: &Instance) -> Option<crate::session::StopCause> {
+    instance.stop_cause.filter(|_| {
+        instance.is_shown_dormant() || instance.status == crate::session::Status::Stopped
+    })
+}
+
+fn info_stop_cause_line(cause: crate::session::StopCause, theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("Last stop: ", Style::default().fg(theme.dimmed)),
+        Span::styled(cause.label().to_string(), Style::default().fg(theme.dimmed)),
+    ])
 }
 
 /// Row count of the Terminal-view (and Tool-view) info header
@@ -75,7 +96,20 @@ pub fn terminal_info_height(instance: &Instance) -> u16 {
     } else {
         0
     };
-    base + sandbox_lines
+    let stop_lines: u16 = if terminal_info_stop_cause(instance).is_some() {
+        1
+    } else {
+        0
+    };
+    base + sandbox_lines + stop_lines
+}
+
+/// Terminal-view `Last stop:` cause: only a plain Stopped row with a recorded
+/// cause.
+fn terminal_info_stop_cause(instance: &Instance) -> Option<crate::session::StopCause> {
+    instance
+        .stop_cause
+        .filter(|_| instance.status == crate::session::Status::Stopped)
 }
 
 /// The geometry of the preview body, computed once so every consumer agrees on
@@ -244,8 +278,11 @@ pub(crate) fn agent_info_lines(
                 Span::styled(label, Style::default().fg(color))
             },
         ]),
-        session_id_line(instance, theme),
     ]);
+    if let Some(cause) = agent_info_stop_cause(instance) {
+        info_lines.push(info_stop_cause_line(cause, theme));
+    }
+    info_lines.push(session_id_line(instance, theme));
 
     // Add sandbox information if present
     if let Some(sandbox) = &instance.sandbox_info {
@@ -331,6 +368,9 @@ pub(crate) fn terminal_info_lines(
         ]),
         session_id_line(instance, theme),
     ];
+    if let Some(cause) = terminal_info_stop_cause(instance) {
+        info_lines.push(info_stop_cause_line(cause, theme));
+    }
     if let Some(sandbox) = &instance.sandbox_info {
         if sandbox.enabled {
             info_lines.push(Line::from(vec![

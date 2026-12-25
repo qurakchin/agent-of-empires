@@ -203,6 +203,7 @@ mod apply_session_id_updates;
 mod archive_restart_grouping;
 mod click_to_select;
 mod command_errors;
+mod confirm_start_stopped;
 mod creation_fence;
 mod dialog_mouse;
 mod divider_drag;

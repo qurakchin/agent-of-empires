@@ -2215,6 +2215,13 @@ pub struct SessionResponse {
     pub dormant: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_dormant_since: Option<String>,
+    /// Why the session last stopped: `"user"` (manual Stop) or `"idle_timeout"`
+    /// (auto-stopped after inactivity). Absent when the daemon did not record a
+    /// cause (older daemons/rows, internal teardown). Only meaningful while
+    /// `status == "Stopped"` for plain terminal rows; structured rows keep
+    /// their dormant/Stopped visuals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<String>,
     #[serde(default)]
     pub pane_dead_observed: bool,
     #[serde(default)]
