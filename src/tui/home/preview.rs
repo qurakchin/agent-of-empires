@@ -1,6 +1,9 @@
 //! The preview pane's text view, its selection, and the cache behind it.
 
 use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
+
+use crate::tui::components::text::{line_columns, LineColumns};
 
 /// The output pane's text layout, captured at render time so input handlers can map screen
 /// cells to content lines. The output renders unwrapped and unscrolled horizontally, so row
@@ -96,6 +99,97 @@ impl PreviewSelection {
                 (right_excl > left).then(|| Rect {
                     x: left,
                     y: pane.y + (line - top) as u16,
+                    width: right_excl - left,
+                    height: 1,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The painted info header: its pane and the column map of each row as drawn,
+/// clipped to the pane width. The info header never scrolls, so selection
+/// coordinates are plain `(col_offset, row_offset)` offsets into this pane.
+pub(in crate::tui) struct PreviewInfoText {
+    pub(in crate::tui) pane: Rect,
+    pub(in crate::tui) lines: Vec<LineColumns>,
+}
+
+impl PreviewInfoText {
+    pub(in crate::tui) fn from_lines(pane: Rect, lines: &[Line<'static>]) -> Self {
+        let lines = lines
+            .iter()
+            .map(|line| line_columns(line, pane.width))
+            .collect();
+        Self { pane, lines }
+    }
+
+    /// Rows that actually carry text (never more than the painted pane height).
+    pub(in crate::tui) fn row_count(&self) -> usize {
+        self.lines.len().min(self.pane.height as usize)
+    }
+
+    /// True when `(col, row)` lands on a painted info row.
+    pub(in crate::tui) fn contains(&self, col: u16, row: u16) -> bool {
+        self.pane.contains(Position::from((col, row)))
+            && usize::from(row - self.pane.y) < self.row_count()
+    }
+
+    /// Clamp a screen cell into the selectable info rows as `(col_offset, row_offset)`.
+    pub(in crate::tui) fn screen_to_content(&self, col: u16, row: u16) -> (u16, u16) {
+        let rows = self.row_count();
+        if self.pane.width == 0 || rows == 0 {
+            return (0, 0);
+        }
+        let col_off = col.clamp(self.pane.x, self.pane.right() - 1) - self.pane.x;
+        let last_row = self.pane.y + rows as u16 - 1;
+        let row_off = row.clamp(self.pane.y, last_row) - self.pane.y;
+        (col_off, row_off)
+    }
+}
+
+/// Text selection inside the fixed info header, in pane-relative display cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct InfoSelection {
+    pub(in crate::tui) anchor: (u16, u16),
+    pub(in crate::tui) extent: (u16, u16),
+    pub(in crate::tui) finalized: bool,
+}
+
+impl InfoSelection {
+    /// Anchor and extent in reading order.
+    pub(in crate::tui) fn ordered(self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.extent.1, self.extent.0) {
+            (self.anchor, self.extent)
+        } else {
+            (self.extent, self.anchor)
+        }
+    }
+
+    /// Per-row flow-shape screen rects over the info pane.
+    pub(in crate::tui) fn screen_flow_rects(self, pane: Rect, row_count: usize) -> Vec<Rect> {
+        if pane.width == 0 || row_count == 0 {
+            return Vec::new();
+        }
+        let ((start_col, start_row), (end_col, end_row)) = self.ordered();
+        let last_row = row_count as u16 - 1;
+        if start_row > last_row {
+            return Vec::new();
+        }
+        let end_row = end_row.min(last_row);
+        (start_row..=end_row)
+            .filter_map(|row| {
+                let left_off = if row == start_row { start_col } else { 0 };
+                let right_off_excl = if row == end_row {
+                    end_col.saturating_add(1).min(pane.width)
+                } else {
+                    pane.width
+                };
+                let left = pane.x + left_off.min(pane.width);
+                let right_excl = pane.x + right_off_excl;
+                (right_excl > left).then(|| Rect {
+                    x: left,
+                    y: pane.y + row,
                     width: right_excl - left,
                     height: 1,
                 })

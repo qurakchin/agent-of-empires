@@ -49,7 +49,7 @@ impl<'a> CachedPreview<'a> {
 /// taller pane than the visible output area, the top of its output gets
 /// clipped on every frame and the user sees content shifted up.
 pub fn agent_info_height(instance: &Instance) -> u16 {
-    let base: u16 = 3; // profile+tool / path / status
+    let base: u16 = 4; // profile+tool / path / status / id
     let sandbox_lines: u16 = if instance.is_sandboxed() { 1 } else { 0 };
     if let Some(wt) = instance.worktree_info.as_ref() {
         // blank + header + branch + main (+ optional base)
@@ -69,7 +69,7 @@ pub fn agent_info_height(instance: &Instance) -> u16 {
 /// pane, which is `inner.height - terminal_info_height(inst) - 1`
 /// (info header + one row for the inner ` Terminal Output ` banner).
 pub fn terminal_info_height(instance: &Instance) -> u16 {
-    let base: u16 = 3; // title / path / status
+    let base: u16 = 4; // title / path / status / id
     let sandbox_lines: u16 = if instance.sandbox_info.as_ref().is_some_and(|s| s.enabled) {
         1
     } else {
@@ -150,6 +150,204 @@ impl PreviewLayout {
     }
 }
 
+/// The native conversation id shown in the preview info header, if the agent has
+/// reported one. Structured sessions carry it in `acp_session_id`, terminal ones in
+/// `agent_session_id`; fall back to the other so an imported or handed-off session
+/// still shows its identity.
+fn native_session_id(instance: &Instance) -> Option<&str> {
+    let acp = instance.acp_session_id.as_deref().filter(|s| !s.is_empty());
+    let agent = instance
+        .agent_session_id
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    if instance.is_structured() {
+        acp.or(agent)
+    } else {
+        agent.or(acp)
+    }
+}
+
+/// The header row for the session id. The row is always present so the info
+/// height never changes when an agent reports its id; an absent id shows a
+/// dimmed placeholder.
+fn session_id_line(instance: &Instance, theme: &Theme) -> Line<'static> {
+    let value = match native_session_id(instance) {
+        Some(id) => Span::styled(id.to_string(), Style::default().fg(theme.text)),
+        None => Span::styled("—".to_string(), Style::default().fg(theme.dimmed)),
+    };
+    Line::from(vec![
+        Span::styled("ID:      ", Style::default().fg(theme.dimmed)),
+        value,
+    ])
+}
+
+/// Build the Agent-view info header lines. Shared by the renderer and the
+/// info-selection extractor so both agree row for row.
+pub(crate) fn agent_info_lines(
+    instance: &Instance,
+    theme: &Theme,
+    idle_decay_window: Duration,
+) -> Vec<Line<'static>> {
+    let mut info_lines = Vec::new();
+
+    // Profile and Tool on the same row to save vertical space
+    let mut profile_tool_spans = Vec::new();
+    if !instance.source_profile.is_empty() {
+        profile_tool_spans.push(Span::styled("Profile: ", Style::default().fg(theme.dimmed)));
+        profile_tool_spans.push(Span::styled(
+            instance.source_profile.clone(),
+            Style::default().fg(theme.accent),
+        ));
+        profile_tool_spans.push(Span::raw("  "));
+    }
+    profile_tool_spans.push(Span::styled("Tool: ", Style::default().fg(theme.dimmed)));
+    profile_tool_spans.push(Span::styled(
+        instance.tool.clone(),
+        Style::default().fg(theme.accent),
+    ));
+    info_lines.push(Line::from(profile_tool_spans));
+
+    info_lines.extend([
+        Line::from(vec![
+            Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
+            Span::styled(
+                shorten_path(&instance.project_path),
+                Style::default().fg(theme.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
+            {
+                // A dormant (idle-reaped, resumable) structured worker
+                // reads "Dormant" in dim amber, distinct from a deliberate
+                // Stop or a live Idle. See #2250.
+                let (label, color) = if instance.is_shown_dormant() {
+                    ("Dormant".to_string(), theme.dormant())
+                } else {
+                    (
+                        format!("{:?}", instance.status),
+                        match instance.status {
+                            crate::session::Status::Running => theme.running,
+                            crate::session::Status::Waiting => theme.waiting,
+                            crate::session::Status::Idle => {
+                                theme.idle_color_at_age(instance.idle_age(), idle_decay_window)
+                            }
+                            crate::session::Status::Unknown => theme.waiting,
+                            crate::session::Status::Stopped => theme.dimmed,
+                            crate::session::Status::Error => theme.error,
+                            crate::session::Status::Starting => theme.dimmed,
+                            crate::session::Status::Deleting => theme.waiting,
+                            crate::session::Status::Creating => theme.accent,
+                        },
+                    )
+                };
+                Span::styled(label, Style::default().fg(color))
+            },
+        ]),
+        session_id_line(instance, theme),
+    ]);
+
+    // Add sandbox information if present
+    if let Some(sandbox) = &instance.sandbox_info {
+        if sandbox.enabled {
+            info_lines.push(Line::from(vec![
+                Span::styled("Sandbox: ", Style::default().fg(theme.dimmed)),
+                Span::styled(
+                    sandbox.container_name.clone(),
+                    Style::default().fg(theme.sandbox),
+                ),
+            ]));
+        }
+    }
+
+    // Add worktree information if present
+    if let Some(wt_info) = &instance.worktree_info {
+        info_lines.push(Line::from(""));
+        info_lines.push(Line::from(vec![
+            Span::styled("─", Style::default().fg(theme.border)),
+            Span::styled(" Worktree ", Style::default().fg(theme.dimmed)),
+            Span::styled("─", Style::default().fg(theme.border)),
+        ]));
+        info_lines.push(Line::from(vec![
+            Span::styled("Branch:  ", Style::default().fg(theme.dimmed)),
+            Span::styled(wt_info.branch.clone(), Style::default().fg(theme.branch)),
+        ]));
+        info_lines.push(Line::from(vec![
+            Span::styled("Main:    ", Style::default().fg(theme.dimmed)),
+            Span::styled(
+                shorten_path(&wt_info.main_repo_path),
+                Style::default().fg(theme.text),
+            ),
+        ]));
+        if let Some(base) = wt_info.base_branch.as_deref() {
+            info_lines.push(Line::from(vec![
+                Span::styled("Base:    ", Style::default().fg(theme.dimmed)),
+                Span::styled(base.to_string(), Style::default().fg(theme.branch)),
+            ]));
+        }
+    }
+    info_lines
+}
+
+/// Build the Terminal-view (and Tool-view) info header lines.
+pub(crate) fn terminal_info_lines(
+    instance: &Instance,
+    terminal_presence: crate::session::PanePresence,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    use crate::session::PanePresence;
+
+    let mut info_lines = vec![
+        Line::from(vec![
+            Span::styled("Title:   ", Style::default().fg(theme.dimmed)),
+            Span::styled(
+                instance.title.clone(),
+                Style::default().fg(theme.text).bold(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
+            Span::styled(
+                shorten_path(&instance.project_path),
+                Style::default().fg(theme.text),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
+            Span::styled(
+                match terminal_presence {
+                    PanePresence::Alive => "Running",
+                    PanePresence::Dead => "Exited",
+                    PanePresence::Absent => "Not started",
+                    PanePresence::Unknown => "Unknown",
+                }
+                .to_string(),
+                Style::default().fg(if terminal_presence == PanePresence::Alive {
+                    theme.terminal_active
+                } else {
+                    theme.dimmed
+                }),
+            ),
+        ]),
+        session_id_line(instance, theme),
+    ];
+    if let Some(sandbox) = &instance.sandbox_info {
+        if sandbox.enabled {
+            info_lines.push(Line::from(vec![
+                Span::styled("Sandbox: ", Style::default().fg(theme.dimmed)),
+                Span::styled(
+                    sandbox.container_name.clone(),
+                    Style::default().fg(theme.sandbox),
+                ),
+            ]));
+        }
+    }
+    info_lines
+}
+
+/// The info header drawn on a frame: its area and the lines painted there.
+pub(crate) type PaintedInfo = (Rect, Vec<Line<'static>>);
+
 pub struct Preview;
 
 impl Preview {
@@ -165,7 +363,7 @@ impl Preview {
         compact: bool,
         show_info: bool,
         activate_key: &str,
-    ) {
+    ) -> Option<PaintedInfo> {
         use crate::session::PanePresence;
         // One source of truth for the header / banner / output split. Compact
         // viewports and the hidden-header toggle both collapse to "output owns
@@ -173,47 +371,11 @@ impl Preview {
         let layout =
             PreviewLayout::compute(area, compact, show_info, terminal_info_height(instance));
 
-        if let Some(info_area) = layout.info {
-            // Minimal info for terminal view.
-            let mut info_lines = vec![
-                Line::from(vec![
-                    Span::styled("Title:   ", Style::default().fg(theme.dimmed)),
-                    Span::styled(&instance.title, Style::default().fg(theme.text).bold()),
-                ]),
-                Line::from(vec![
-                    Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
-                    Span::styled(
-                        shorten_path(&instance.project_path),
-                        Style::default().fg(theme.text),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
-                    Span::styled(
-                        match terminal_presence {
-                            PanePresence::Alive => "Running",
-                            PanePresence::Dead => "Exited",
-                            PanePresence::Absent => "Not started",
-                            PanePresence::Unknown => "Unknown",
-                        },
-                        Style::default().fg(if terminal_presence == PanePresence::Alive {
-                            theme.terminal_active
-                        } else {
-                            theme.dimmed
-                        }),
-                    ),
-                ]),
-            ];
-            if let Some(sandbox) = &instance.sandbox_info {
-                if sandbox.enabled {
-                    info_lines.push(Line::from(vec![
-                        Span::styled("Sandbox: ", Style::default().fg(theme.dimmed)),
-                        Span::styled(&sandbox.container_name, Style::default().fg(theme.sandbox)),
-                    ]));
-                }
-            }
-            frame.render_widget(Paragraph::new(info_lines), info_area);
-        }
+        let painted_info = layout.info.map(|info_area| {
+            let info_lines = terminal_info_lines(instance, terminal_presence, theme);
+            frame.render_widget(Paragraph::new(info_lines.clone()), info_area);
+            (info_area, info_lines)
+        });
 
         // `output.height` is the authoritative visible-row count; no separate
         // banner subtraction (that lives entirely in `PreviewLayout::compute`).
@@ -278,6 +440,7 @@ impl Preview {
             .alignment(Alignment::Center);
             frame.render_widget(hint, inner);
         }
+        painted_info
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -291,13 +454,14 @@ impl Preview {
         idle_decay_window: Duration,
         compact: bool,
         show_info: bool,
-    ) {
+    ) -> Option<PaintedInfo> {
         // One source of truth for the split. With the header hidden or the
         // viewport compact the output claims the whole pane.
         let layout = PreviewLayout::compute(area, compact, show_info, agent_info_height(instance));
-        if let Some(info_area) = layout.info {
-            Self::render_info(frame, info_area, instance, theme, idle_decay_window);
-        }
+        let painted_info = layout.info.map(|info_area| {
+            let lines = Self::render_info(frame, info_area, instance, theme, idle_decay_window);
+            (info_area, lines)
+        });
         Self::render_output_cached(
             frame,
             layout.output,
@@ -307,6 +471,7 @@ impl Preview {
             scroll_offset,
             theme,
         );
+        painted_info
     }
 
     pub(crate) fn render_info(
@@ -315,104 +480,10 @@ impl Preview {
         instance: &Instance,
         theme: &Theme,
         idle_decay_window: Duration,
-    ) {
-        let mut info_lines = Vec::new();
-
-        // Profile and Tool on the same row to save vertical space
-        let mut profile_tool_spans = Vec::new();
-        if !instance.source_profile.is_empty() {
-            profile_tool_spans.push(Span::styled("Profile: ", Style::default().fg(theme.dimmed)));
-            profile_tool_spans.push(Span::styled(
-                &instance.source_profile,
-                Style::default().fg(theme.accent),
-            ));
-            profile_tool_spans.push(Span::raw("  "));
-        }
-        profile_tool_spans.push(Span::styled("Tool: ", Style::default().fg(theme.dimmed)));
-        profile_tool_spans.push(Span::styled(
-            &instance.tool,
-            Style::default().fg(theme.accent),
-        ));
-        info_lines.push(Line::from(profile_tool_spans));
-
-        info_lines.extend([
-            Line::from(vec![
-                Span::styled("Path:    ", Style::default().fg(theme.dimmed)),
-                Span::styled(
-                    shorten_path(&instance.project_path),
-                    Style::default().fg(theme.text),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
-                {
-                    // A dormant (idle-reaped, resumable) structured worker
-                    // reads "Dormant" in dim amber, distinct from a deliberate
-                    // Stop or a live Idle. See #2250.
-                    let (label, color) = if instance.is_shown_dormant() {
-                        ("Dormant".to_string(), theme.dormant())
-                    } else {
-                        (
-                            format!("{:?}", instance.status),
-                            match instance.status {
-                                crate::session::Status::Running => theme.running,
-                                crate::session::Status::Waiting => theme.waiting,
-                                crate::session::Status::Idle => {
-                                    theme.idle_color_at_age(instance.idle_age(), idle_decay_window)
-                                }
-                                crate::session::Status::Unknown => theme.waiting,
-                                crate::session::Status::Stopped => theme.dimmed,
-                                crate::session::Status::Error => theme.error,
-                                crate::session::Status::Starting => theme.dimmed,
-                                crate::session::Status::Deleting => theme.waiting,
-                                crate::session::Status::Creating => theme.accent,
-                            },
-                        )
-                    };
-                    Span::styled(label, Style::default().fg(color))
-                },
-            ]),
-        ]);
-
-        // Add sandbox information if present
-        if let Some(sandbox) = &instance.sandbox_info {
-            if sandbox.enabled {
-                info_lines.push(Line::from(vec![
-                    Span::styled("Sandbox: ", Style::default().fg(theme.dimmed)),
-                    Span::styled(&sandbox.container_name, Style::default().fg(theme.sandbox)),
-                ]));
-            }
-        }
-
-        // Add worktree information if present
-        if let Some(wt_info) = &instance.worktree_info {
-            info_lines.push(Line::from(""));
-            info_lines.push(Line::from(vec![
-                Span::styled("─", Style::default().fg(theme.border)),
-                Span::styled(" Worktree ", Style::default().fg(theme.dimmed)),
-                Span::styled("─", Style::default().fg(theme.border)),
-            ]));
-            info_lines.push(Line::from(vec![
-                Span::styled("Branch:  ", Style::default().fg(theme.dimmed)),
-                Span::styled(&wt_info.branch, Style::default().fg(theme.branch)),
-            ]));
-            info_lines.push(Line::from(vec![
-                Span::styled("Main:    ", Style::default().fg(theme.dimmed)),
-                Span::styled(
-                    shorten_path(&wt_info.main_repo_path),
-                    Style::default().fg(theme.text),
-                ),
-            ]));
-            if let Some(base) = wt_info.base_branch.as_deref() {
-                info_lines.push(Line::from(vec![
-                    Span::styled("Base:    ", Style::default().fg(theme.dimmed)),
-                    Span::styled(base, Style::default().fg(theme.branch)),
-                ]));
-            }
-        }
-
-        let paragraph = Paragraph::new(info_lines);
-        frame.render_widget(paragraph, area);
+    ) -> Vec<Line<'static>> {
+        let info_lines = agent_info_lines(instance, theme, idle_decay_window);
+        frame.render_widget(Paragraph::new(info_lines.clone()), area);
+        info_lines
     }
 
     fn render_output_cached(
