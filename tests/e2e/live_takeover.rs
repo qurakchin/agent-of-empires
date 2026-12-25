@@ -111,9 +111,6 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
     // A deadline only bounds failure, so the startup waits allow a cold start after a
     // build. The claim-to-grid wait below is bound by the daemon's re-arm window instead.
     const STARTUP: Duration = Duration::from_secs(30);
-    let gate = h.home_path().join("vt-arm-gate");
-    std::fs::create_dir(&gate).expect("create VT arm gate");
-    std::fs::write(gate.join("attempt-1-release"), b"").expect("release the first VT arm");
     h.spawn_tui();
     let runtime_state = h.home_path().join("runtime-state");
     crate::harness::wait_until(
@@ -125,47 +122,29 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         },
     );
     h.wait_for_timeout("Takeover", STARTUP);
+    h.send_keys("Enter");
+    h.wait_for_timeout("LIVE", STARTUP);
 
     let socket = h.home_path().join("tmux.sock");
     let agent_session = list_sessions_on(&socket)
         .into_iter()
         .find(|name| name.starts_with("aoe_dev_") && !name.starts_with("aoe_e2e_"))
         .expect("agent tmux session exists");
-    let adopted_path = gate.join("adopted-owner");
-    let adopted_pipe = || {
-        std::fs::read_to_string(&adopted_path)
-            .map_err(|error| format!("TUI has not adopted a channel: {error}"))
-            .and_then(|owner| {
-                if owner.is_empty() {
-                    Err("TUI has not recorded its pipe owner".to_owned())
-                } else {
-                    Ok(owner)
-                }
-            })
-    };
-    // Live mode replaces the preview pipe. Opening Web in between would claim the free pipe.
-    let preview_pipe = crate::harness::wait_until(STARTUP, Duration::from_millis(50), adopted_pipe);
-    h.send_keys("Enter");
-    h.wait_for_timeout("LIVE", STARTUP);
     let tui_pipe = crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
-        let adopted = adopted_pipe()?;
         let state = pane_field(
             &h,
             &agent_session,
-            "#{@aoe_size_owner}|#{@aoe_vt_owner}|#{@aoe_vt_pipe_owner}|#{pane_pipe}",
+            "#{@aoe_size_owner}|#{@aoe_vt_owner}|#{pane_pipe}",
         );
         let mut fields = state.split('|');
-        match (fields.next(), fields.next(), fields.next(), fields.next()) {
-            (Some(size), Some(lease), Some(pipe), Some("1"))
-                if size.starts_with("tui-")
-                    && lease == pipe
-                    && lease == adopted
-                    && lease != preview_pipe =>
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(size), Some(owner), Some("1"))
+                if size.starts_with("tui-") && !owner.is_empty() =>
             {
-                Ok(lease.to_owned())
+                Ok(owner.to_owned())
             }
             _ => Err(format!(
-                "TUI has not adopted a new live VT pipe and size lock: {state:?}"
+                "TUI has not taken the Route A size lock and daemon VT pipe: {state:?}"
             )),
         }
     });
@@ -216,9 +195,9 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         ws.send(Ws::Text(r#"{"type":"resize","cols":80,"rows":24}"#.into()))
             .await
             .unwrap();
-        // The capture loop announces the transport on its own task, so it may arrive before
-        // or after the resize's size_owner reply.
-        let (mut owner, mut fallback) = (None, None);
+        // Route A: TUI and Web share the daemon's single VT pipe, so the Web socket
+        // opens directly on `grid: true` while still seeing `owner: "tui"`.
+        let (mut owner, mut initial_transport) = (None, None);
         until(
             &mut ws,
             Duration::from_secs(10),
@@ -226,50 +205,43 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
             |v| {
                 match v["type"].as_str() {
                     Some("size_owner") if owner.is_none() => owner = Some(v.clone()),
-                    Some("transport") if fallback.is_none() => fallback = Some(v.clone()),
+                    Some("transport") if initial_transport.is_none() && v["grid"] == true => {
+                        initial_transport = Some(v.clone())
+                    }
                     _ => {}
                 }
-                owner.is_some() && fallback.is_some()
+                owner.is_some() && initial_transport.is_some()
             },
         )
         .await;
-        let (owner, fallback) = (owner.unwrap(), fallback.unwrap());
+        let (owner, initial_transport) = (owner.unwrap(), initial_transport.unwrap());
         assert_eq!(owner["is_owner"], false, "{owner}");
         assert_eq!(owner["owner"], "tui", "{owner}");
-        assert_eq!(fallback["grid"], false, "{fallback}");
-        assert_eq!(fallback["reason"], "pipe_owned", "{fallback}");
+        assert_eq!(initial_transport["grid"], true, "{initial_transport}");
+        assert!(
+            initial_transport.get("reason").is_none(),
+            "shared daemon grid must not report pipe_owned: {initial_transport}"
+        );
 
         ws.send(Ws::Text(r#"{"type":"claim"}"#.into()))
             .await
             .unwrap();
-        // The claim queues the re-arm before it replies, so the grid transport can
-        // arrive first. The daemon retries arming for twice the VT lease TTL.
-        let (mut claimed, mut grid) = (false, None);
-        until(
-            &mut ws,
-            Duration::from_secs(10),
-            "claimed and grid transport",
-            |v| {
-                match v["type"].as_str() {
-                    Some("size_owner") if v["is_owner"] == true => claimed = true,
-                    Some("transport") if grid.is_none() => grid = Some(v.clone()),
-                    _ => {}
-                }
-                claimed && grid.is_some()
-            },
-        )
+        until(&mut ws, Duration::from_secs(10), "claimed", |v| {
+            v["type"] == "size_owner" && v["is_owner"] == true
+        })
         .await;
-        let grid = grid.unwrap();
-        assert_eq!(grid["grid"], true, "{grid}");
+        // Single daemon pipe stays unchanged across ownership handoff.
         // Read while the socket is open: closing it releases the daemon's pipe.
         let owner = pane_field(&h, &agent_session, "#{@aoe_vt_owner}");
         assert!(
-            !owner.is_empty() && owner != tui_pipe,
-            "the Web socket's grid must hold the pipe, not the TUI ({tui_pipe}); got {owner:?}"
+            !owner.is_empty() && owner == tui_pipe,
+            "the daemon's single VT pipe must stay intact across takeover ({tui_pipe}); got {owner:?}"
         );
+        // Wait for the TUI to observe the Web takeover while the Web socket is still open
+        // (closing immediately releases @aoe_size_owner before read_size_holder runs).
+        h.wait_for_timeout("Web dashboard took control", Duration::from_secs(10));
         let _ = ws.close(None).await;
     });
-    h.assert_screen_contains("Web dashboard took control");
 }
 
 /// Reading a history too deep for the grid captures only when the pane changes. A redrawn line

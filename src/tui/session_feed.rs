@@ -1110,6 +1110,7 @@ pub struct SessionFeed {
     cityhall: Arc<AtomicBool>,
     /// Whether the attached Daemon serves read-only, also a handshake property.
     read_only: Arc<AtomicBool>,
+    live_endpoint: Arc<std::sync::Mutex<Option<crate::daemon::DaemonEndpoint>>>,
     version_mismatch: Arc<std::sync::Mutex<Option<VersionMismatch>>>,
     commands: Option<tokio::sync::mpsc::Sender<SessionCommand>>,
     pending: HashMap<String, PendingCommand>,
@@ -1153,6 +1154,7 @@ impl SessionFeed {
             native_grant: Arc::new(AtomicU64::new(0)),
             cityhall: Arc::new(AtomicBool::new(false)),
             read_only: Arc::new(AtomicBool::new(false)),
+            live_endpoint: Arc::new(std::sync::Mutex::new(None)),
             version_mismatch: Arc::default(),
             commands: None,
             pending: HashMap::new(),
@@ -1173,6 +1175,10 @@ impl SessionFeed {
     pub(crate) fn suspend_for_dashboard(&mut self) {
         set_grant(&self.grant, false);
         set_grant(&self.native_grant, false);
+        *self
+            .live_endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.quit_control.send_replace(None);
         if let Some(task) = self.task.take() {
             task.abort();
@@ -1184,6 +1190,10 @@ impl SessionFeed {
     pub(crate) fn connect_prepared(&mut self, profile: String, prepared: Option<Prepared>) {
         set_grant(&self.grant, false);
         set_grant(&self.native_grant, false);
+        *self
+            .live_endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.quit_control.send_replace(None);
         if let Some(task) = self.task.take() {
             task.abort();
@@ -1200,6 +1210,8 @@ impl SessionFeed {
         self.cityhall = cityhall.clone();
         let read_only = Arc::new(AtomicBool::new(false));
         self.read_only = read_only.clone();
+        let live_endpoint = Arc::new(std::sync::Mutex::new(None));
+        self.live_endpoint = live_endpoint.clone();
         let mismatch_cell = Arc::new(std::sync::Mutex::new(None));
         self.version_mismatch = mismatch_cell.clone();
         let (commands, requests) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
@@ -1235,6 +1247,11 @@ impl SessionFeed {
                 *mismatch_cell.lock().unwrap() = mismatch;
                 set_grant(&grant, connection.mutations_allowed());
                 set_grant(&native_grant, connection.native_interaction_allowed());
+                *live_endpoint
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = client
+                    .unix_path()
+                    .map(|p| crate::daemon::local_unix_endpoint(p.to_path_buf(), None));
                 quit_control.send_replace(Some(QuitCancellationHandle {
                     client: client.clone(),
                     epoch: epoch.clone(),
@@ -1264,6 +1281,9 @@ impl SessionFeed {
                             Err(error) => {
                                 set_grant(&grant, false);
                                 set_grant(&native_grant, false);
+                                *live_endpoint
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                                 progress.send_replace(Some(Vec::new()));
                                 sandbox_progress.send_replace(Vec::new());
                                 sender.send_replace(Some(SessionFeedResult::Unavailable(
@@ -1378,6 +1398,17 @@ impl SessionFeed {
     /// a narrower mutation policy than the local owner this process runs as.
     pub(crate) fn cityhall_mode(&self) -> bool {
         self.cityhall.load(Ordering::SeqCst)
+    }
+
+    /// Local Unix daemon endpoint when connected, for daemon-backed live streams.
+    pub(crate) fn daemon_endpoint(&self) -> Option<crate::daemon::DaemonEndpoint> {
+        if !self.native_interaction_available() {
+            return None;
+        }
+        self.live_endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// True when the attached Daemon was started read-only.

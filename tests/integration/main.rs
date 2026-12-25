@@ -39,6 +39,7 @@ mod daemon_core_web_optional;
 mod hidden_env_batch;
 mod hooks_cli;
 mod hooks_config;
+mod live_route_a_matrix;
 #[cfg(debug_assertions)]
 mod mcp_oauth;
 #[cfg(unix)]

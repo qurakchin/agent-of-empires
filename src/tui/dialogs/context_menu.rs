@@ -298,7 +298,7 @@ impl ContextMenuDialog {
             .position(|(action, _)| *action == ContextMenuAction::SwitchView)
             .unwrap_or(self.items.len());
         self.items
-            .insert(at, (ContextMenuAction::SetYolo(!yolo), label));
+            .insert(at, (ContextMenuAction::SetYolo(!yolo), label.to_owned()));
         self
     }
 

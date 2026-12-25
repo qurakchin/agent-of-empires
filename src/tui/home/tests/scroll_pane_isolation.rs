@@ -345,6 +345,7 @@ fn queued_preview_input_cannot_inherit_a_regranted_native_capability() {
         synthetic_preview_receipt(),
         crate::tui::home::live_send::TmuxKey::Named("Enter".into()),
         lease,
+        None,
     ));
 }
 
@@ -456,4 +457,186 @@ fn palette_command_while_live_exits_live() {
         !env.view.sidebar_collapsed,
         "sidebar was never collapsed, so it stays expanded"
     );
+}
+
+#[test]
+#[serial]
+fn normal_screen_batched_scroll_scales_step_and_clamps_at_eight() {
+    let (mut env, _native_driver) = passive_env_with_cursor(alt_screen_cursor(false, false, false));
+    env.view.preview_scroll_offset = 10;
+
+    assert!(env.view.handle_scroll_up_n(50, 10, 4));
+    assert_eq!(env.view.preview_scroll_offset, 22, "4 notches = +12 lines");
+
+    assert!(env.view.handle_scroll_down_n(50, 10, 4));
+    assert_eq!(env.view.preview_scroll_offset, 10, "4 notches = -12 lines");
+
+    assert!(env.view.handle_scroll_up_n(50, 10, 99));
+    assert_eq!(
+        env.view.preview_scroll_offset, 34,
+        "count=99 must clamp to 8 notches (+24 lines)"
+    );
+}
+
+#[test]
+#[serial]
+fn alt_screen_batched_wheel_sends_single_passive_input_ws_frame() {
+    use crate::daemon::live::{LiveClientMessage, LivePaneMeta, LiveServerMessage};
+    use crate::tui::home::daemon_live::{spawn_daemon_live, StreamSink};
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use base64::Engine as _;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let addr = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/sessions/s-wheel/live-ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let tx = tx.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let _ = socket
+                            .send(Message::Text(
+                                serde_json::to_string(&LiveServerMessage::Frame {
+                                    seq: 1,
+                                    content: "ok\n".repeat(24),
+                                    meta: LivePaneMeta {
+                                        rows: 24,
+                                        alt_screen: true,
+                                        mouse: true,
+                                        mouse_sgr: true,
+                                        ..LivePaneMeta::default()
+                                    },
+                                })
+                                .unwrap()
+                                .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(msg)) = socket.recv().await {
+                            if let Message::Text(t) = msg {
+                                let _ = tx.send(t.to_string());
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        addr
+    });
+
+    struct StopOnDrop(crate::tui::home::daemon_live::DaemonLiveHandle);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
+    let got_frame = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let got_frame_cb = got_frame.clone();
+    let endpoint = crate::daemon::DaemonEndpoint::new(
+        format!("http://{addr}"),
+        None,
+        crate::daemon::Source::Env,
+    );
+    let handle = spawn_daemon_live(
+        endpoint,
+        "s-wheel".into(),
+        60,
+        true,
+        StreamSink {
+            on_frame: Box::new(move |_, _, _| {
+                got_frame_cb.store(true, std::sync::atomic::Ordering::Release);
+            }),
+            on_clipboard: Box::new(|_| {}),
+            is_current: Box::new(|| true),
+            on_exit: None,
+        },
+    );
+    let _stop_guard = StopOnDrop(handle.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (!handle.is_connected() || !got_frame.load(std::sync::atomic::Ordering::Acquire))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        handle.is_connected() && got_frame.load(std::sync::atomic::Ordering::Acquire),
+        "mock WS client must connect and receive initial frame"
+    );
+
+    let (mut env, _native_driver) = passive_env_with_cursor(alt_screen_cursor(true, true, true));
+    let target = env.view.preview_capture_target.clone().unwrap_or_default();
+    let capture_worker = env
+        .view
+        .preview_capture_worker
+        .as_mut()
+        .expect("capture worker");
+    capture_worker.set_target_with_session(&target, Some("s-wheel"), None, None);
+    let gen = capture_worker.current_generation_for_test();
+    capture_worker.set_daemon_live_for_test(Some(handle.clone()));
+    env.view.preview_cache.capture_generation = gen;
+    env.view.preview_scroll_offset = 10;
+
+    let handled = env.view.handle_scroll_up_n(50, 10, 5);
+    assert!(handled, "alt-screen SGR wheel must be forwarded");
+    assert_eq!(env.view.preview_scroll_offset, 0);
+
+    let passive_msgs = rt.block_on(async {
+        let mut out = Vec::new();
+        let settle_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(350);
+        while tokio::time::Instant::now() < settle_deadline {
+            let rem = settle_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(msg)) = tokio::time::timeout(rem, rx.recv()).await else {
+                break;
+            };
+            if msg.contains("\"passive_input\"") {
+                out.push(msg);
+            }
+        }
+        out
+    });
+    assert_eq!(
+        passive_msgs.len(),
+        1,
+        "expected exactly 1 batched passive_input WS frame, got {passive_msgs:?}"
+    );
+    let parsed: LiveClientMessage =
+        serde_json::from_str(&passive_msgs[0]).expect("valid LiveClientMessage");
+    let LiveClientMessage::PassiveInput { bytes_b64 } = parsed else {
+        panic!("expected PassiveInput, got {}", passive_msgs[0]);
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(bytes_b64)
+        .expect("valid base64");
+    let s = String::from_utf8(decoded).expect("valid utf8 SGR");
+    assert_eq!(
+        s.matches("\x1b[<64;").count(),
+        5,
+        "expected 5 concatenated SGR wheel-up sequences in one frame, got {s:?}"
+    );
+}
+
+#[test]
+#[serial]
+fn alt_screen_wheel_without_daemon_falls_back_cleanly() {
+    let (mut env, _native_driver) = passive_env_with_cursor(alt_screen_cursor(true, true, true));
+    env.view
+        .preview_capture_worker
+        .as_ref()
+        .expect("capture worker")
+        .set_daemon_live_for_test(None);
+    env.view.preview_scroll_offset = 10;
+
+    let handled = env.view.handle_scroll_up_n(50, 10, 3);
+    assert!(handled, "fallback oneshot path should handle wheel");
+    assert_eq!(env.view.preview_scroll_offset, 0);
 }
