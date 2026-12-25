@@ -11,12 +11,24 @@ const MOMENTUM_STOP_VELOCITY = 0.05;
 
 type Cell = { col: number; row: number };
 
+function clearSelectionInside(scrollerRef?: RefObject<HTMLDivElement | null>) {
+  const scroller = scrollerRef?.current;
+  const sel = document.getSelection();
+  if (!scroller || !sel || sel.isCollapsed || sel.rangeCount === 0) return;
+  if (scroller.contains(sel.anchorNode) || scroller.contains(sel.focusNode)) {
+    sel.removeAllRanges();
+  }
+}
+
 /** Wheel, paced touch-notch, momentum, and mouse-button forwarding to a full-screen mouse app. */
 export function useForwardInput({
   streamFrame,
   lineH,
   rowsRef,
   forwardModeRef,
+  rawForwardModeRef,
+  shiftSelectingRef,
+  scrollerRef,
   mouseSgrRef,
   pointerCell,
   inputPaneMiddleRow,
@@ -30,6 +42,9 @@ export function useForwardInput({
   lineH: number;
   rowsRef: RefObject<number>;
   forwardModeRef: RefObject<boolean>;
+  rawForwardModeRef?: RefObject<boolean>;
+  shiftSelectingRef?: RefObject<boolean>;
+  scrollerRef?: RefObject<HTMLDivElement | null>;
   mouseSgrRef: RefObject<boolean>;
   pointerCell: (clientX: number, clientY: number) => Cell;
   inputPaneMiddleRow: () => number;
@@ -53,17 +68,20 @@ export function useForwardInput({
   const lastForwardCellRef = useRef<{ col: number; row: number } | null>(null);
   const onWheel = useCallback(
     (e: React.WheelEvent) => {
-      if (!forwardModeRef.current || !Number.isFinite(e.deltaY)) return;
+      const enabled = rawForwardModeRef ? rawForwardModeRef.current : forwardModeRef.current;
+      if (!enabled || shiftSelectingRef?.current) return;
+      if (!Number.isFinite(e.deltaY)) return;
       const unit = lineH || 16;
       const factor = e.deltaMode === 1 ? unit : e.deltaMode === 2 ? unit * (rowsRef.current || 1) : 1;
       wheelAccumRef.current += e.deltaY * factor;
       const { notches, remainder } = wheelNotches(wheelAccumRef.current, unit, 8);
       wheelAccumRef.current = remainder;
       if (!Number.isFinite(notches) || notches === 0) return;
+      clearSelectionInside(scrollerRef);
       const { col, row } = pointerCell(e.clientX, e.clientY);
       forwardWheel(notches < 0, mouseSgrRef.current, col, row, Math.abs(notches));
     },
-    [lineH, rowsRef, pointerCell, forwardWheel, forwardModeRef, mouseSgrRef],
+    [lineH, rowsRef, pointerCell, forwardWheel, forwardModeRef, rawForwardModeRef, shiftSelectingRef, scrollerRef, mouseSgrRef],
   );
 
   const cancelTouchWheelQueue = useCallback(() => notchPacer.cancel(), [notchPacer]);
@@ -136,12 +154,14 @@ export function useForwardInput({
   // Mouse buttons for a full-screen mouse app; touch has its own path and Shift keeps local selection.
   const onPointerDown = useCallback(
     (e: React.PointerEvent) => {
-      if (e.pointerType !== "mouse" || !forwardModeRef.current || e.shiftKey) return;
+      const enabled = rawForwardModeRef ? rawForwardModeRef.current : forwardModeRef.current;
+      if (e.pointerType !== "mouse" || !enabled || e.shiftKey) return;
       const base = [0, 1, 2].includes(e.button) ? e.button : -1;
       // A primary press on a link belongs to the browser; capture would retarget the click away from it.
       if (base < 0 || (base === 0 && (e.target as Element | null)?.closest?.("a[href]"))) return;
+      clearSelectionInside(scrollerRef);
       e.preventDefault();
-      inputRef.current?.focus();
+      inputRef.current?.focus({ preventScroll: true });
       const { col, row } = pointerCell(e.clientX, e.clientY);
       forwardButton(base, false, false, mouseSgrRef.current, col, row);
       forwardBtnRef.current = base;
@@ -152,7 +172,7 @@ export function useForwardInput({
         // Unsupported in jsdom; capture is optional.
       }
     },
-    [pointerCell, forwardButton, inputRef, forwardModeRef, mouseSgrRef],
+    [pointerCell, forwardButton, inputRef, forwardModeRef, rawForwardModeRef, scrollerRef, mouseSgrRef],
   );
   const onPointerMove = useCallback(
     (e: React.PointerEvent) => {

@@ -33,6 +33,7 @@ mod daemon_client;
 mod hidden_env_batch;
 mod hooks_cli;
 mod hooks_config;
+mod live_route_a_matrix;
 #[cfg(unix)]
 mod migration_hostile_layouts;
 mod migration_pipeline;

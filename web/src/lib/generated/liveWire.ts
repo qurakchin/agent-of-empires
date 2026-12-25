@@ -30,7 +30,19 @@ mouseSgr: boolean, pane0: LivePane0 | null,
  * the next row (a soft wrap), ascending. Absent when none do, or when the
  * transport cannot tell (a composited split window).
  */
-wrapped?: Array<number>, };
+wrapped?: Array<number>, 
+/**
+ * Optional pane width in columns (populated for `client=tui` streams).
+ */
+cols?: number, 
+/**
+ * Optional hardware cursor visibility (populated for `client=tui` streams).
+ */
+cursorVisible?: boolean, 
+/**
+ * Optional any-event mouse tracking DEC 1003 flag (populated for `client=tui` streams).
+ */
+mouseAll?: boolean, };
 
 export type LiveTransportReason = "pipe_owned";
 
@@ -62,7 +74,19 @@ mouseSgr: boolean, pane0: LivePane0 | null,
  * the next row (a soft wrap), ascending. Absent when none do, or when the
  * transport cannot tell (a composited split window).
  */
-wrapped?: Array<number>, } | { "type": "patch", seq: number, base: number, shift: number, lines: Array<[number, string]>, 
+wrapped?: Array<number>, 
+/**
+ * Optional pane width in columns (populated for `client=tui` streams).
+ */
+cols?: number, 
+/**
+ * Optional hardware cursor visibility (populated for `client=tui` streams).
+ */
+cursorVisible?: boolean, 
+/**
+ * Optional any-event mouse tracking DEC 1003 flag (populated for `client=tui` streams).
+ */
+mouseAll?: boolean, } | { "type": "patch", seq: number, base: number, shift: number, lines: Array<[number, string]>, 
 /**
  * Rows of live screen at the end of `content`; the rest is history.
  */
@@ -88,6 +112,18 @@ mouseSgr: boolean, pane0: LivePane0 | null,
  * the next row (a soft wrap), ascending. Absent when none do, or when the
  * transport cannot tell (a composited split window).
  */
-wrapped?: Array<number>, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "input_unconfirmed" } | { "type": "clipboard", text: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason, };
+wrapped?: Array<number>,
+/**
+ * Optional pane width in columns (populated for `client=tui` streams).
+ */
+cols?: number,
+/**
+ * Optional hardware cursor visibility (populated for `client=tui` streams).
+ */
+cursorVisible?: boolean,
+/**
+ * Optional any-event mouse tracking DEC 1003 flag (populated for `client=tui` streams).
+ */
+mouseAll?: boolean, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "input_unconfirmed" } | { "type": "clipboard", text: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason, };
 
-export type LiveClientMessage = { "type": "resize", cols: number, rows: number, } | { "type": "window", lines: number, } | { "type": "cadence", fast: boolean, } | { "type": "claim_if_vacant" } | { "type": "claim" } | { "type": "caps", deflate: boolean, patch: boolean, } | { "type": "resync" } | { "type": "paste", text: string, submit: boolean, };
+export type LiveClientMessage = { "type": "resize", cols: number, rows: number, } | { "type": "window", lines: number, } | { "type": "cadence", fast: boolean, } | { "type": "claim_if_vacant" } | { "type": "claim" } | { "type": "caps", deflate: boolean, patch: boolean, } | { "type": "resync" } | { "type": "paste", text: string, submit: boolean, } | { "type": "release" } | { "type": "passive_input", bytes_b64: string, };

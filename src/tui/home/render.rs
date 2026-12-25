@@ -2745,6 +2745,7 @@ impl HomeView {
         let worker = self.split_capture_worker.get_or_insert_with(|| {
             let worker = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
             worker.set_vt_enabled(false);
+            worker.set_daemon_stream_enabled(false);
             worker
         });
         if self.split_capture_target.as_deref() != Some(target.as_str()) {
@@ -2933,6 +2934,12 @@ impl HomeView {
         self.preview_worker_pulse = observation;
         stalled
     }
+    /// Whether the preview may subscribe to the daemon's shared live-ws stream (Route A).
+    /// Unlike local `pipe-pane` (`preview_vt_enabled`), a passive daemon subscription does
+    /// not hold any local pipe and therefore stays active across `live_takeover`.
+    pub(super) fn preview_daemon_stream_enabled(&self) -> bool {
+        self.vt_live_enabled && !matches!(self.view_mode, ViewMode::Terminal)
+    }
     /// Whether the preview of `target` may read through the VT pipe. Shell terminals and
     /// a pane another surface took over use capture-pane; the latter lets the new owner
     /// arm the pipe, which this process's lease would otherwise hold.
@@ -2973,11 +2980,13 @@ impl HomeView {
             // repaint can expose a PROMPT_EOL_MARK to a pipe-pane seed, producing a false
             // frame before the grid reconciles. Slower, but no seed handoff.
             worker.set_vt_enabled(self.preview_vt_enabled(desired.as_deref()));
+            worker.set_daemon_stream_enabled(self.preview_daemon_stream_enabled());
             worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
             self.preview_capture_worker = Some(worker);
         }
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_native_input_lease(self.session_feed.native_input_lease());
+            worker.set_daemon_endpoint(self.session_feed.daemon_endpoint());
         }
         let pinned = self
             .live_send_worker
@@ -2989,8 +2998,18 @@ impl HomeView {
             .as_ref()
             .and_then(live_send::LiveSendWorker::input_receipt)
             .filter(|_| live && pinned.is_none());
+        let daemon_session_id = if matches!(self.view_mode, ViewMode::Structured) {
+            self.selected_session.clone()
+        } else {
+            None
+        };
         let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
-            worker.set_bound_target(desired.as_deref().unwrap_or_default(), pinned, receipt)
+            worker.set_target_with_session(
+                desired.as_deref().unwrap_or_default(),
+                daemon_session_id.as_deref(),
+                pinned,
+                receipt,
+            )
         });
         if retargeted || self.preview_capture_target != desired {
             let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {
@@ -3042,6 +3061,7 @@ impl HomeView {
             worker.set_live(live);
             worker.set_forward_empty(forward_empty);
             worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
+            worker.set_daemon_stream_enabled(self.preview_daemon_stream_enabled());
             worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
         }
     }

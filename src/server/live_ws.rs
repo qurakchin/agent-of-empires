@@ -10,6 +10,11 @@
 //!
 //! Pane JSON shapes are defined in `crate::daemon::live`.
 //! One WebSocket serves each viewer at `/sessions/{id}/live-ws`.
+//! Optional query parameter: `?client=tui` identifies a trusted local TUI
+//! connection arriving over the owner-only Unix socket or direct local
+//! loopback TCP (fail-closed behind a proxy when forwarded headers are absent
+//! or non-loopback). Trusted TUI connections use `tui-*` owner IDs, skip
+//! passive auto-reclaim, and may send whitelisted `passive_input`.
 //!
 //! Server -> client, JSON text frames:
 //!   `{"type":"frame","content":"<ANSI text>","rows":..,"history":..,
@@ -77,6 +82,14 @@
 //!     `window-size latest` restored) when the owner disconnects.
 //!   `{"type":"claim"}`: explicit take-over from a non-owner; steals the
 //!     lock even from a live holder and sizes the window to this client.
+//!   `{"type":"claim_if_vacant"}`: claim the size-owner lock only when vacant,
+//!     without resizing the window.
+//!   `{"type":"release"}`: release this client's size-owner lock without
+//!     closing the live stream.
+//!   `{"type":"passive_input","bytes_b64":"..."}`: forward base64-encoded
+//!     passive navigation/mouse bytes (PageUp/PageDown, X10 mouse, SGR 1006
+//!     mouse) without claiming or stealing `size_owner`. Honored only for
+//!     trusted local non-read-only `?client=tui` connections.
 //!   `{"type":"window","lines":N}`: total capture window (history +
 //!     screen). Clamped to [screen rows, MAX_WINDOW_LINES].
 //!   `{"type":"cadence","fast":bool}`: capture cadence. Fast while the
@@ -105,7 +118,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -115,21 +130,21 @@ use super::pane::{
     close_early, wait_for_tmux_ready, PaneReadiness, CLOSE_CODE_GOING_AWAY, CLOSE_CODE_PTY_DEAD,
     CLOSE_CODE_TRY_AGAIN_LATER,
 };
+use super::peer::ConnectionPeer;
 use super::AppState;
 use crate::daemon::live::{
-    LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta, LiveServerMessage,
-    LiveTransportReason,
+    classify_passive_input, LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta,
+    LiveServerMessage, LiveTransportReason, MAX_PASSIVE_INPUT_BYTES,
 };
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
-/// Capture cadence while the client is at the live edge. Matches the
-/// TUI's live-send fast interval: tight enough that typed echo feels
-/// attach-like, while the content dedup keeps idle panes free.
-const CAPTURE_INTERVAL_FAST_MS: u64 = 50;
+/// Capture cadence while the client is at the live edge. Capped at 100ms (<=10 forks/s)
+/// so fallback capture-pane cannot overwhelm tmux under high load (#5795).
+const CAPTURE_INTERVAL_FAST_MS: u64 = 100;
 /// Cadence while the client reads scrollback or is backgrounded. The
 /// scrolled-up window can be thousands of lines, so frames are big;
-/// at this rate a streaming agent costs at most a few frames per second.
-const CAPTURE_INTERVAL_IDLE_MS: u64 = 250;
+/// at this rate a streaming agent costs at most 2 frames per second.
+const CAPTURE_INTERVAL_IDLE_MS: u64 = 500;
 /// Minimum gap between snapshot samples. This caps a spewing pane at roughly
 /// 60fps instead of continuously forking capture-pane.
 const FRAME_MIN_INTERVAL_MS: u64 = 16;
@@ -161,9 +176,10 @@ const FRESH_SEED_MAX_AGE: Duration = Duration::from_secs(1);
 /// its lease lapse within one TTL.
 #[cfg(unix)]
 const GRID_REARM_WINDOW: Duration = Duration::from_secs(crate::tmux::VT_OWNER_TTL.as_secs() * 2);
-/// Gap between those arming attempts.
+/// Gap between those arming attempts. Raised to 1000ms to prevent contested panes
+/// from hammering tmux with repeated arm/capture sequences (#5795).
 #[cfg(unix)]
-const GRID_REARM_RETRY: Duration = Duration::from_millis(250);
+const GRID_REARM_RETRY: Duration = Duration::from_millis(1000);
 /// Gap between snapshot observer arming retries. A refused attempt runs five
 /// tmux commands (pane list, owner read, claim, guarded arm, release) and
 /// spawns and joins one reader thread, so this interval bounds that cost.
@@ -376,6 +392,10 @@ struct LiveSettings {
     /// The holder kind the last `size_owner` sent named; `None` until the first one. Held
     /// while a `size_owner` is built and sent, so a holder update can't overtake a claim reply.
     sent_holder: tokio::sync::Mutex<Option<Option<LiveOwnerKind>>>,
+    /// Latest observed alternate-screen flag for this pane, gating passive PageUp/PageDown.
+    pane_alt_screen: AtomicBool,
+    /// Latest observed mouse-tracking flag for this pane, gating passive mouse bytes.
+    pane_mouse_tracking: AtomicBool,
 }
 
 impl LiveSettings {
@@ -393,6 +413,8 @@ impl LiveSettings {
             #[cfg(unix)]
             grid_rearm_until_ms: AtomicU64::new(0),
             sent_holder: tokio::sync::Mutex::new(None),
+            pane_alt_screen: AtomicBool::new(false),
+            pane_mouse_tracking: AtomicBool::new(false),
         }
     }
 
@@ -657,7 +679,7 @@ fn holder_update(
 
 async fn read_size_holder(tmux_name: &str) -> Option<String> {
     let name = tmux_name.to_string();
-    tokio::task::spawn_blocking(move || crate::tmux::Session::from_name(&name).size_owner())
+    tokio::task::spawn_blocking(move || crate::tmux::Session::from_name(&name).active_size_owner())
         .await
         .ok()
         .flatten()
@@ -810,10 +832,130 @@ enum CaptureOutcome {
 
 static LIVE_CLIENT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Optional peer identity extracted from connection extensions without failing
+/// requests in unit tests that omit `ConnectInfo`.
+pub struct MaybeConnectionPeer(Option<ConnectionPeer>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybeConnectionPeer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<ConnectionPeer>>() {
+            return Ok(Self(Some(*peer)));
+        }
+        if let Some(ConnectInfo(addr)) = parts.extensions.get::<ConnectInfo<std::net::SocketAddr>>()
+        {
+            return Ok(Self(Some(ConnectionPeer::Tcp(*addr))));
+        }
+        Ok(Self(None))
+    }
+}
+
+fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
+    [
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "forwarded",
+        "cf-connecting-ip",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
+/// Only trust `?client=tui` from the owner-only Unix socket or a direct local
+/// loopback TCP connection. When `behind_tunnel` is enabled, fail closed via
+/// `Ingress::resolve` so missing or non-loopback forwarding headers are denied.
+pub(crate) fn is_trusted_tui_peer(
+    peer: Option<ConnectionPeer>,
+    headers: &HeaderMap,
+    state: &AppState,
+) -> bool {
+    is_trusted_tui_peer_with_proxy(peer, headers, state.behind_tunnel, state.trust_cf_header)
+}
+
+fn is_trusted_tui_peer_with_proxy(
+    peer: Option<ConnectionPeer>,
+    headers: &HeaderMap,
+    behind_tunnel: bool,
+    trust_cf_header: bool,
+) -> bool {
+    match peer {
+        Some(ConnectionPeer::UnixOwner { .. }) => true,
+        Some(ConnectionPeer::Tcp(addr)) => {
+            if !addr.ip().to_canonical().is_loopback() {
+                return false;
+            }
+            if behind_tunnel {
+                super::ingress::Ingress::resolve(addr, headers, true, trust_cf_header)
+                    .client_ip
+                    .is_loopback()
+            } else {
+                !has_proxy_forwarding_header(headers)
+            }
+        }
+        None => false,
+    }
+}
+
+/// Sanitize a client-supplied `tui-*` owner id from trusted local query params.
+fn sanitize_tui_owner_id(raw: Option<&str>) -> Option<String> {
+    let id = raw?;
+    if !id.starts_with("tui-") || id.len() <= 4 || id.len() > 64 {
+        return None;
+    }
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .then(|| id.to_owned())
+}
+
+/// Read the session's current `(id, title)` so release runs off the async worker
+/// and still finds the renamed tmux session even if the tmux cache is stale.
+async fn read_release_identity(
+    lookup: &Option<(Arc<AppState>, String)>,
+) -> Option<(String, String)> {
+    let (state, id) = lookup.as_ref()?;
+    let instances = state.instances.read().await;
+    instances
+        .iter()
+        .find(|i| i.id == *id)
+        .map(|inst| (inst.id.clone(), inst.title.clone()))
+}
+
+fn release_size_owner_for_session(
+    identity: Option<(String, String)>,
+    fallback: &str,
+    owner_id: &str,
+    sizing: &LiveSizing,
+) -> (String, Option<String>) {
+    let release = |name: &str| {
+        sizing.release(&crate::tmux::Session::from_name(name), owner_id);
+    };
+    let Some((id, title)) = identity else {
+        release(fallback);
+        return (fallback.to_owned(), None);
+    };
+    let generated = crate::tmux::Session::generate_name(&id, &title);
+    let resolved = crate::tmux::Session::resolve_name(&id, &title);
+    release(&generated);
+    let distinct_resolved = if resolved != generated {
+        release(&resolved);
+        Some(resolved)
+    } else {
+        None
+    };
+    if fallback != generated && distinct_resolved.as_deref() != Some(fallback) {
+        release(fallback);
+    }
+    (generated, distinct_resolved)
+}
+
 pub async fn live_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(q): Query<LiveWsQuery>,
+    peer: MaybeConnectionPeer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     debug!(target: "terminal.ws", session = %id, kind = "live", "ws route entered");
     if let Some(resp) = super::api::cityhall_block(&state) {
@@ -838,6 +980,16 @@ pub async fn live_terminal_ws(
     let daemon_read_only = state.read_only;
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
+    let vt_hub = Some(Arc::clone(&state.vt_hub));
+    let is_tui_client =
+        q.client.as_deref() == Some("tui") && is_trusted_tui_peer(peer.0, &headers, &state);
+    let tui_owner_id = is_tui_client
+        .then(|| sanitize_tui_owner_id(q.owner_id.as_deref()))
+        .flatten();
+    let tui_handoff_from = is_tui_client
+        .then(|| sanitize_tui_owner_id(q.handoff_from.as_deref()))
+        .flatten();
+    let agent_release_lookup = Some((state.clone(), id.clone()));
 
     match target {
         Some((tmux_name, instance, enter_delay_ms)) => ws
@@ -860,6 +1012,11 @@ pub async fn live_terminal_ws(
                                 wake,
                                 selected: (!read_only).then_some(InputSelection::Agent(instance)),
                                 kind,
+                                vt_hub,
+                                is_tui_client,
+                                tui_owner_id,
+                                tui_handoff_from,
+                                agent_release_lookup,
                             },
                             shutdown,
                             LiveTransport::Grid,
@@ -885,19 +1042,51 @@ pub struct TerminalIndexQuery {
     pub index: u32,
 }
 
+/// Query parameters accepted by live terminal WebSocket routes.
+/// `index` selects the paired terminal instance (>= 1 for additional web tabs, #2437).
+/// `client=tui` marks a local TUI subscriber so its owner id uses `tui-*` and
+/// it receives lossless `PaneCursor` fields plus `passive_input` support.
+/// `owner_id` optionally supplies the trusted local TUI connection's `tui-*` lock id.
+/// `handoff_from` optionally names the previous trusted local `tui-*` lock id for a
+/// one-shot atomic handoff on `claim_if_vacant` or `resize`.
+#[derive(Deserialize, Default)]
+pub struct LiveWsQuery {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub handoff_from: Option<String>,
+}
+
 /// Live view for the paired host shell (TerminalSession). Mirrors the
 /// paired PTY route's pane revival so a dead shell heals on reconnect.
 pub async fn live_paired_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(q): Query<TerminalIndexQuery>,
+    Query(q): Query<LiveWsQuery>,
+    peer: MaybeConnectionPeer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let is_tui_client =
+        q.client.as_deref() == Some("tui") && is_trusted_tui_peer(peer.0, &headers, &state);
+    let tui_owner_id = is_tui_client
+        .then(|| sanitize_tui_owner_id(q.owner_id.as_deref()))
+        .flatten();
+    let tui_handoff_from = is_tui_client
+        .then(|| sanitize_tui_owner_id(q.handoff_from.as_deref()))
+        .flatten();
     live_shell_ws(
         ws,
         state,
         id,
         q.index,
+        is_tui_client,
+        tui_owner_id,
+        tui_handoff_from,
         "paired-live",
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_paired_if_dead(state, id, inst, index))
@@ -911,13 +1100,26 @@ pub async fn live_container_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(q): Query<TerminalIndexQuery>,
+    Query(q): Query<LiveWsQuery>,
+    peer: MaybeConnectionPeer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let is_tui_client =
+        q.client.as_deref() == Some("tui") && is_trusted_tui_peer(peer.0, &headers, &state);
+    let tui_owner_id = is_tui_client
+        .then(|| sanitize_tui_owner_id(q.owner_id.as_deref()))
+        .flatten();
+    let tui_handoff_from = is_tui_client
+        .then(|| sanitize_tui_owner_id(q.handoff_from.as_deref()))
+        .flatten();
     live_shell_ws(
         ws,
         state,
         id,
         q.index,
+        is_tui_client,
+        tui_owner_id,
+        tui_handoff_from,
         "container-live",
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_container_if_dead(
@@ -937,11 +1139,15 @@ type RespawnFn = for<'a> fn(
     Box<dyn std::future::Future<Output = anyhow::Result<super::pane::LiveShellTarget>> + Send + 'a>,
 >;
 
+#[allow(clippy::too_many_arguments)]
 async fn live_shell_ws(
     ws: WebSocketUpgrade,
     state: Arc<AppState>,
     id: String,
     index: u32,
+    is_tui_client: bool,
+    tui_owner_id: Option<String>,
+    tui_handoff_from: Option<String>,
     kind: &'static str,
     respawn: RespawnFn,
 ) -> axum::response::Response {
@@ -1016,6 +1222,7 @@ async fn live_shell_ws(
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
     let wake = Some((state.clone(), id.clone()));
+    let vt_hub = Some(Arc::clone(&state.vt_hub));
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
             let _ = work
@@ -1029,6 +1236,11 @@ async fn live_shell_ws(
                             wake,
                             selected,
                             kind: LiveKind::Shell,
+                            vt_hub,
+                            is_tui_client,
+                            tui_owner_id,
+                            tui_handoff_from,
+                            agent_release_lookup: None,
                         },
                         shutdown,
                         LiveTransport::Snapshot,
@@ -1040,13 +1252,19 @@ async fn live_shell_ws(
         .into_response()
 }
 
-/// Where a pane's input goes: whether this viewer may type, and the session it belongs to,
-/// so accepted input clears that row's Ignore marker.
+/// Where a pane's input goes: whether this viewer may type, the session it belongs to,
+/// so accepted input clears that row's Ignore marker, the daemon warm hub, and whether
+/// this viewer is a local TUI client.
 struct LiveInput {
     read_only: bool,
     wake: Option<(Arc<AppState>, String)>,
     selected: Option<InputSelection>,
     kind: LiveKind,
+    vt_hub: Option<Arc<super::vt_hub::VtHub>>,
+    is_tui_client: bool,
+    tui_owner_id: Option<String>,
+    tui_handoff_from: Option<String>,
+    agent_release_lookup: Option<(Arc<AppState>, String)>,
 }
 
 /// What a socket's pane belongs to, which decides how losing it is told to the browser.
@@ -1243,6 +1461,11 @@ async fn handle_live_ws_inner(
         wake,
         selected,
         kind,
+        vt_hub,
+        is_tui_client,
+        tui_owner_id,
+        tui_handoff_from,
+        agent_release_lookup,
     } = input;
     if matches!(kind, LiveKind::Agent { stopped: true, .. }) {
         let name = tmux_name.clone();
@@ -1259,6 +1482,9 @@ async fn handle_live_ws_inner(
     match wait_for_tmux_ready(&tmux_name).await {
         PaneReadiness::Ready => {}
         PaneReadiness::Dead => {
+            if let Some(hub) = vt_hub.as_ref() {
+                hub.evict_async(tmux_name.clone()).await;
+            }
             warn!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "pane dead, closing 4001");
             close_early(&mut socket, CLOSE_CODE_PTY_DEAD, "pty_dead").await;
             return;
@@ -1287,12 +1513,29 @@ async fn handle_live_ws_inner(
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
-    let owner_id = format!(
-        "live-{}",
-        LIVE_CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
+    let owner_id = if is_tui_client {
+        tui_owner_id.unwrap_or_else(|| {
+            format!(
+                "tui-{}",
+                LIVE_CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed)
+            )
+        })
+    } else {
+        format!(
+            "live-{}",
+            LIVE_CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        )
+    };
+    let mut handoff_from: Option<String> = if is_tui_client {
+        tui_handoff_from.filter(|id| id != &owner_id)
+    } else {
+        None
+    };
     // Wakes the capture loop out of its inter-capture sleep.
     let nudge = Arc::new(tokio::sync::Notify::new());
+    let mut owner_rx_task = vt_hub
+        .as_ref()
+        .map(|hub| hub.subscribe_owner_changes(&tmux_name));
 
     #[cfg(unix)]
     let config = crate::session::config::Config::load_or_warn();
@@ -1323,6 +1566,8 @@ async fn handle_live_ws_inner(
             .as_ref()
             .is_none_or(|route| channel.matches_input_pane(&route.pane))
     });
+    #[cfg(unix)]
+    let vt_is_none = vt.is_none();
     // The grid this socket renders from. The capture loop fills it when a
     // take-over lets a socket that opened on the fallback arm one; resizes
     // read it to reseed that grid.
@@ -1335,7 +1580,7 @@ async fn handle_live_ws_inner(
     #[cfg(unix)]
     let observer_wanted = transport == LiveTransport::Snapshot || clipboard_forward;
     #[cfg(unix)]
-    let osc52 = if observer_wanted && vt.is_none() {
+    let osc52 = if observer_wanted && vt_is_none {
         let name = tmux_name.clone();
         let observer_route = route.clone();
         tokio::task::spawn_blocking(move || {
@@ -1367,9 +1612,11 @@ async fn handle_live_ws_inner(
     #[cfg(unix)]
     let mut capture_osc52 = osc52;
     #[cfg(unix)]
-    let mut capture_vt = vt.clone();
+    let mut capture_vt = vt;
     #[cfg(unix)]
     let capture_slot = Arc::clone(&vt_slot);
+    let capture_hub = vt_hub.clone();
+    let daemon_shutdown = shutdown.clone();
     let capture_stop = shutdown.child_token();
     let capture_cancelled = capture_stop.clone();
     let capture_route = route.clone();
@@ -1399,6 +1646,7 @@ async fn handle_live_ws_inner(
             }
             close_unbound_input(&capture_tx, &capture_cancelled).await;
         };
+        let mut pane_dead = false;
         #[cfg(unix)]
         let mut osc52_seen = capture_osc52
             .as_ref()
@@ -1466,19 +1714,57 @@ async fn handle_live_ws_inner(
         let mut last_reclaim = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
         let mut last_holder_check = std::time::Instant::now();
         let mut capture_lost = false;
+        let mut owner_rx = owner_rx_task.take();
+        let mut force_owner_check = false;
         loop {
             if capture_cancelled.is_cancelled() {
                 break;
+            }
+            let mut owner_event = std::mem::take(&mut force_owner_check);
+            if let Some(rx) = owner_rx.as_mut() {
+                let mut closed = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(origin) if origin != capture_owner => {
+                            owner_event = true;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            owner_event = true;
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed {
+                    owner_rx = None;
+                }
+            }
+            if owner_event {
+                // Force immediate ownership re-check without waiting for the heartbeat.
+                last_heartbeat = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
+                last_reclaim = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
+                last_holder_check = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
             }
             // Whatever demoted this socket, a re-armed grid is not its to keep.
             // Other viewers keep their own handles.
             #[cfg(unix)]
             if rearmed_vt && !capture_settings.is_owner.load(Ordering::Relaxed) {
-                capture_vt = None;
+                let old_vt = capture_vt.take();
                 vt_rx = None;
-                // Drop outside the guard so channel teardown does not run under the mutex.
+                // Drop outside the guard and off async workers so channel teardown
+                // never blocks Tokio on tmux fork or reader.join().
                 let released = capture_slot.lock().unwrap().take();
-                drop(released);
+                if old_vt.is_some() || released.is_some() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        drop(old_vt);
+                        drop(released);
+                    })
+                    .await;
+                }
                 rearmed_vt = false;
             }
             // A take-over freed the pipe another process held when this socket
@@ -1913,8 +2199,10 @@ async fn handle_live_ws_inner(
                             .await;
                         }
                     }
-                    // Auto-reclaim.
+                    // Auto-reclaim (Web viewers only: TUI preview sockets never passively claim
+                    // or fight over `@aoe_size_owner`; TUI claims explicitly via `Claim` in live-send).
                     else if !read_only
+                        && !is_tui_client
                         && !capture_settings.is_owner.load(Ordering::Relaxed)
                         && capture_settings.fast.load(Ordering::Relaxed)
                         && last_reclaim.elapsed() >= SIZE_OWNER_HEARTBEAT
@@ -1970,6 +2258,9 @@ async fn handle_live_ws_inner(
                                     &capture_owner,
                                 )
                                 .await;
+                                if let Some(hub) = capture_hub.as_ref() {
+                                    hub.notify_owner_changed(&capture_tmux, &capture_owner);
+                                }
                             }
                         }
                     }
@@ -2199,6 +2490,14 @@ async fn handle_live_ws_inner(
                             break;
                         }
                     }
+                    capture_settings.pane_alt_screen.store(
+                        cursor.as_ref().is_some_and(|c| c.alternate_on),
+                        Ordering::Relaxed,
+                    );
+                    capture_settings.pane_mouse_tracking.store(
+                        cursor.as_ref().is_some_and(|c| c.mouse_tracking),
+                        Ordering::Relaxed,
+                    );
                     let frame = (content, cursor, wrapped);
                     // A resync republishes even when the frame is unchanged.
                     let force_full = capture_settings.force_full.swap(false, Ordering::Relaxed);
@@ -2223,9 +2522,18 @@ async fn handle_live_ws_inner(
                         let json = match patch {
                             Some((changed, shift)) => {
                                 stats.patches += 1;
-                                patch_json(&changed, shift, seq, frame.1.as_ref(), &frame.2)
+                                patch_json(
+                                    &changed,
+                                    shift,
+                                    seq,
+                                    frame.1.as_ref(),
+                                    &frame.2,
+                                    is_tui_client,
+                                )
                             }
-                            None => frame_json(&frame.0, frame.1.as_ref(), seq, &frame.2),
+                            None => {
+                                frame_json(&frame.0, frame.1.as_ref(), seq, &frame.2, is_tui_client)
+                            }
                         };
                         last_sent = Some((lines.iter().map(|l| l.to_string()).collect(), history));
                         stats.publishes += 1;
@@ -2261,6 +2569,10 @@ async fn handle_live_ws_inner(
                         if capture_cancelled.is_cancelled() {
                             break;
                         }
+                        pane_dead = true;
+                        if let Some(hub) = capture_hub.as_ref() {
+                            hub.evict_async(capture_tmux.clone()).await;
+                        }
                         let _ = capture_tx
                             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                                 code: CLOSE_CODE_PTY_DEAD,
@@ -2279,6 +2591,28 @@ async fn handle_live_ws_inner(
                 wake = tokio::select! {
                     biased;
                     _ = capture_cancelled.cancelled() => break,
+                    _ = async {
+                        match owner_rx.as_mut() {
+                            Some(rx) => loop {
+                                match rx.recv().await {
+                                    Ok(origin) if origin == capture_owner => continue,
+                                    Ok(_)
+                                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        break;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            },
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        // `recv().await` already consumed the broadcast event (or lag notice),
+                        // so top-of-loop `try_recv()` sees Empty; force an immediate re-check.
+                        force_owner_check = true;
+                        Wake::Nudge
+                    }
                     w = async {
                         match idle_rx {
                             Some(rx) => wait_for_activity(&capture_settings, &capture_nudge, rx, sample_started).await,
@@ -2318,6 +2652,51 @@ async fn handle_live_ws_inner(
                         reason: reason.into(),
                     })))
                     .await;
+            }
+        }
+        // Keep the live `VtChannel` warm for rapid session switching / reconnects
+        // instead of immediately tearing down `pipe-pane`. In Route A every
+        // `LiveTransport::Grid` subscriber shares the single daemon `VtChannel` via
+        // `REGISTRY`, so retaining on disconnect is intentional even when this socket
+        // was a passive viewer or lost `size_owner` (so warm A->B->A stays ~0ms).
+        // Check daemon `shutdown` (not per-connection `capture_cancelled`, which
+        // always fires on disconnect).
+        #[cfg(unix)]
+        if let Some(ch) = capture_vt.take() {
+            let slot_vt = capture_slot.lock().unwrap().take();
+            let osc52_exit = capture_osc52.take();
+            if let Some(hub) = capture_hub.as_ref().filter(|_| {
+                transport == LiveTransport::Grid
+                    && !pane_dead
+                    && !capture_lost
+                    && !daemon_shutdown.is_cancelled()
+                    && ch.is_alive()
+            }) {
+                hub.retain_warm_async(capture_tmux.clone(), ch).await;
+                if slot_vt.is_some() || osc52_exit.is_some() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        drop(slot_vt);
+                        drop(osc52_exit);
+                    })
+                    .await;
+                }
+            } else {
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(ch);
+                    drop(slot_vt);
+                    drop(osc52_exit);
+                })
+                .await;
+            }
+        } else {
+            let slot_vt = capture_slot.lock().unwrap().take();
+            let osc52_exit = capture_osc52.take();
+            if slot_vt.is_some() || osc52_exit.is_some() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(slot_vt);
+                    drop(osc52_exit);
+                })
+                .await;
             }
         }
         debug!(
@@ -2454,6 +2833,14 @@ async fn handle_live_ws_inner(
                                     settings.window_lines.store(floor, Ordering::Relaxed);
                                 }
                                 if read_only {
+                                    send_size_owner(
+                                        &out_tx,
+                                        &settings,
+                                        &tmux_name,
+                                        false,
+                                        &owner_id,
+                                    )
+                                    .await;
                                     nudge.notify_one();
                                     continue;
                                 }
@@ -2463,12 +2850,19 @@ async fn handle_live_ws_inner(
                                 // it sends `claim`.
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
+                                let handoff = handoff_from.take();
                                 #[cfg(unix)]
                                 let resize_vt = vt_slot.lock().unwrap().clone();
                                 let sizing = sizing.clone();
                                 let owned = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
-                                    if !session.claim_size_owner(&who, SIZE_OWNER_TTL) {
+                                    let handoff_refs: Vec<&str> =
+                                        handoff.as_deref().into_iter().collect();
+                                    if !session.claim_or_handoff_size_owner(
+                                        &who,
+                                        &handoff_refs,
+                                        SIZE_OWNER_TTL,
+                                    ) {
                                         return false;
                                     }
                                     #[cfg(unix)]
@@ -2493,6 +2887,11 @@ async fn handle_live_ws_inner(
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
+                                if owned {
+                                    if let Some(hub) = vt_hub.as_ref() {
+                                        hub.notify_owner_changed(&tmux_name, &owner_id);
+                                    }
+                                }
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Window { lines } => {
@@ -2518,9 +2917,16 @@ async fn handle_live_ws_inner(
                                 // tmux.
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
+                                let handoff = handoff_from.take();
                                 let owned = tokio::task::spawn_blocking(move || {
+                                    let handoff_refs: Vec<&str> =
+                                        handoff.as_deref().into_iter().collect();
                                     crate::tmux::Session::from_name(&name)
-                                        .claim_size_owner(&who, SIZE_OWNER_TTL)
+                                        .claim_or_handoff_size_owner(
+                                            &who,
+                                            &handoff_refs,
+                                            SIZE_OWNER_TTL,
+                                        )
                                 })
                                 .await
                                 .unwrap_or(false);
@@ -2530,6 +2936,11 @@ async fn handle_live_ws_inner(
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
+                                if owned {
+                                    if let Some(hub) = vt_hub.as_ref() {
+                                        hub.notify_owner_changed(&tmux_name, &owner_id);
+                                    }
+                                }
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Claim => {
@@ -2570,11 +2981,93 @@ async fn handle_live_ws_inner(
                                 .unwrap_or((false, false));
                                 settings.record_owner_resize(resized);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
+                                handoff_from = None;
                                 #[cfg(unix)]
                                 if owned && vt_pipe_owned {
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
+                                if owned {
+                                    if let Some(hub) = vt_hub.as_ref() {
+                                        hub.notify_owner_changed(&tmux_name, &owner_id);
+                                    }
+                                }
+                                nudge.notify_one();
+                            }
+                            LiveClientMessage::Release => {
+                                if read_only || !settings.is_owner.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                settings.is_owner.store(false, Ordering::Relaxed);
+                                settings.screen_cols.store(0, Ordering::Relaxed);
+                                settings.screen_rows.store(0, Ordering::Relaxed);
+                                let identity = read_release_identity(&agent_release_lookup).await;
+                                let fallback = tmux_name.clone();
+                                let who = owner_id.clone();
+                                let sizing = Arc::clone(&sizing);
+                                let (release_name, resolved_name) =
+                                    tokio::task::spawn_blocking(move || {
+                                        release_size_owner_for_session(
+                                            identity, &fallback, &who, &sizing,
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| (tmux_name.clone(), None));
+                                send_size_owner(
+                                    &out_tx,
+                                    &settings,
+                                    &release_name,
+                                    false,
+                                    &owner_id,
+                                )
+                                .await;
+                                if let Some(hub) = vt_hub.as_ref() {
+                                    hub.notify_owner_changed(&release_name, &owner_id);
+                                    if let Some(resolved) = resolved_name.as_deref() {
+                                        hub.notify_owner_changed(resolved, &owner_id);
+                                    }
+                                }
+                                nudge.notify_one();
+                            }
+                            LiveClientMessage::PassiveInput { bytes_b64 } => {
+                                if read_only || !is_tui_client {
+                                    continue;
+                                }
+                                // Pre-check encoded length before allocating/decoding.
+                                if bytes_b64.len() > MAX_PASSIVE_INPUT_BYTES * 4 / 3 + 4 {
+                                    continue;
+                                }
+                                use base64::Engine as _;
+                                let Ok(bytes) = base64::engine::general_purpose::STANDARD
+                                    .decode(bytes_b64.as_bytes())
+                                else {
+                                    continue;
+                                };
+                                let Some((has_mouse, has_page_key)) =
+                                    classify_passive_input(&bytes)
+                                else {
+                                    continue;
+                                };
+                                if (has_mouse
+                                    && !settings.pane_mouse_tracking.load(Ordering::Relaxed))
+                                    || (has_page_key
+                                        && !settings.pane_alt_screen.load(Ordering::Relaxed))
+                                {
+                                    continue;
+                                }
+                                let Some(route) = route.clone() else {
+                                    continue;
+                                };
+                                let name = tmux_name.clone();
+                                let wake_on_input = wake.as_ref().map(|wake| wake.requests.clone());
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    route.send_bytes(&name, &bytes, || {
+                                        if let Some(requests) = wake_on_input {
+                                            let _ = requests.try_send(());
+                                        }
+                                    })
+                                })
+                                .await;
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Caps { deflate, patch } => {
@@ -2648,6 +3141,13 @@ async fn handle_live_ws_inner(
 
     capture_stop.cancel();
     let _ = capture_task.await;
+    #[cfg(unix)]
+    {
+        let leftover_vt = vt_slot.lock().unwrap().take();
+        if let Some(ch) = leftover_vt {
+            let _ = tokio::task::spawn_blocking(move || drop(ch)).await;
+        }
+    }
     drop(out_tx);
     let _ = send_task.await;
     if let Some(wake) = wake {
@@ -2657,12 +3157,24 @@ async fn handle_live_ws_inner(
     // Release only this viewer's size lease. The last owner restores
     // window-size latest; another viewer's lease remains untouched.
     {
-        let name = tmux_name.clone();
+        let was_owner = settings.is_owner.load(Ordering::Relaxed);
+        let identity = read_release_identity(&agent_release_lookup).await;
+        let fallback = tmux_name.clone();
         let who = owner_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            sizing.release(&crate::tmux::Session::from_name(&name), &who);
+        let sizing = Arc::clone(&sizing);
+        let (release_name, resolved_name) = tokio::task::spawn_blocking(move || {
+            release_size_owner_for_session(identity, &fallback, &who, &sizing)
         })
-        .await;
+        .await
+        .unwrap_or_else(|_| (tmux_name.clone(), None));
+        if was_owner {
+            if let Some(hub) = vt_hub.as_ref() {
+                hub.notify_owner_changed(&release_name, &owner_id);
+                if let Some(resolved) = resolved_name.as_deref() {
+                    hub.notify_owner_changed(resolved, &owner_id);
+                }
+            }
+        }
     }
     debug!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "live ws closed");
 }
@@ -2915,17 +3427,29 @@ fn live_json(message: &LiveServerMessage) -> String {
 }
 
 /// The geometry, cursor and mode fields every frame and patch carries.
-fn frame_meta(cursor: Option<&crate::tmux::PaneCursor>, wrapped: &[u32]) -> LivePaneMeta {
+fn frame_meta(
+    cursor: Option<&crate::tmux::PaneCursor>,
+    wrapped: &[u32],
+    include_tui_meta: bool,
+) -> LivePaneMeta {
     // The cursor is pane relative while composited content uses the window grid.
     let pane0 = cursor.and_then(|c| c.composite_pane0);
     let (origin_x, origin_y) = pane0.map_or((0, 0), |p| (p.left, p.top));
+    let wire_cursor = if include_tui_meta {
+        cursor.map(|c| LiveCursor {
+            x: c.x.saturating_add(origin_x),
+            y: c.y.saturating_add(origin_y),
+        })
+    } else {
+        cursor.filter(|c| c.visible).map(|c| LiveCursor {
+            x: c.x.saturating_add(origin_x),
+            y: c.y.saturating_add(origin_y),
+        })
+    };
     LivePaneMeta {
         rows: cursor.map_or(0, |c| c.pane_height),
         history: cursor.map_or(0, |c| c.history_size),
-        cursor: cursor.filter(|c| c.visible).map(|c| LiveCursor {
-            x: c.x.saturating_add(origin_x),
-            y: c.y.saturating_add(origin_y),
-        }),
+        cursor: wire_cursor,
         // Full-screen (alternate-screen) mouse apps have no capturable scrollback; the client
         // forwards the wheel to the app instead of widening the capture window.
         alt_screen: cursor.is_some_and(|c| c.alternate_on),
@@ -2938,6 +3462,15 @@ fn frame_meta(cursor: Option<&crate::tmux::PaneCursor>, wrapped: &[u32]) -> Live
             top: p.top,
         }),
         wrapped: wrapped.to_vec(),
+        cols: include_tui_meta
+            .then(|| cursor.map(|c| c.pane_width))
+            .flatten(),
+        cursor_visible: include_tui_meta
+            .then(|| cursor.map(|c| c.visible))
+            .flatten(),
+        mouse_all: include_tui_meta
+            .then(|| cursor.map(|c| c.mouse_all))
+            .flatten(),
     }
 }
 
@@ -2948,13 +3481,14 @@ fn patch_json(
     seq: u64,
     cursor: Option<&crate::tmux::PaneCursor>,
     wrapped: &[u32],
+    include_tui_meta: bool,
 ) -> String {
     live_json(&LiveServerMessage::Patch {
         seq,
         base: seq - 1,
         shift,
         lines: changed.iter().map(|(i, row)| (*i, (*row).into())).collect(),
-        meta: frame_meta(cursor, wrapped),
+        meta: frame_meta(cursor, wrapped, include_tui_meta),
     })
 }
 
@@ -2963,11 +3497,12 @@ fn frame_json(
     cursor: Option<&crate::tmux::PaneCursor>,
     seq: u64,
     wrapped: &[u32],
+    include_tui_meta: bool,
 ) -> String {
     live_json(&LiveServerMessage::Frame {
         seq,
         content: content.into(),
-        meta: frame_meta(cursor, wrapped),
+        meta: frame_meta(cursor, wrapped, include_tui_meta),
     })
 }
 
@@ -3342,9 +3877,15 @@ mod tests {
             position_reliable: true,
             composite_pane0: None,
         };
-        let v: serde_json::Value =
-            serde_json::from_str(&patch_json(&[(1, "B"), (3, "e")], 1, 7, Some(&cursor), &[]))
-                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&patch_json(
+            &[(1, "B"), (3, "e")],
+            1,
+            7,
+            Some(&cursor),
+            &[],
+            false,
+        ))
+        .unwrap();
         assert_eq!(v["type"], "patch");
         assert_eq!(v["seq"], 7);
         assert_eq!(v["base"], 6);
@@ -3397,13 +3938,13 @@ mod tests {
         let screen: String = (0..50)
             .map(|i| format!("\x1b[38;5;208mline {i} with some agent output text\x1b[0m\n"))
             .collect();
-        let frame1 = frame_json(&screen, None, 1, &[]);
+        let frame1 = frame_json(&screen, None, 1, &[], false);
         // Frame 2.
         let scrolled = format!(
             "{}\x1b[38;5;208mline 50 with some agent output text\x1b[0m\n",
             screen.split_once('\n').unwrap().1
         );
-        let frame2 = frame_json(&scrolled, None, 2, &[]);
+        let frame2 = frame_json(&scrolled, None, 2, &[], false);
 
         let mut d = FrameDeflater::new();
         let c1 = d.frame(&frame1).unwrap();
@@ -3803,6 +4344,11 @@ mod tests {
                                     wake: None,
                                     selected: None,
                                     kind: LiveKind::Shell,
+                                    vt_hub: None,
+                                    is_tui_client: false,
+                                    tui_owner_id: None,
+                                    tui_handoff_from: None,
+                                    agent_release_lookup: None,
                                 },
                                 shutdown,
                                 LiveTransport::Grid,
@@ -4002,6 +4548,11 @@ mod tests {
                                 wake: None,
                                 selected,
                                 kind,
+                                vt_hub: None,
+                                is_tui_client: false,
+                                tui_owner_id: None,
+                                tui_handoff_from: None,
+                                agent_release_lookup: None,
                             },
                             shutdown,
                             transport,
@@ -5043,5 +5594,928 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn frame_meta_omits_tui_fields_for_web_and_preserves_hidden_cursor_for_tui() {
+        let cursor = crate::tmux::PaneCursor {
+            x: 7,
+            y: 3,
+            visible: false,
+            pane_width: 140,
+            pane_height: 42,
+            history_size: 500,
+            alternate_on: true,
+            mouse_tracking: true,
+            mouse_sgr: true,
+            mouse_all: true,
+            position_reliable: true,
+            composite_pane0: None,
+        };
+
+        let web_meta = frame_meta(Some(&cursor), &[], false);
+        assert!(web_meta.cursor.is_none());
+        assert!(web_meta.cols.is_none());
+        assert!(web_meta.cursor_visible.is_none());
+        assert!(web_meta.mouse_all.is_none());
+
+        let tui_meta = frame_meta(Some(&cursor), &[], true);
+        assert_eq!(tui_meta.cursor, Some(LiveCursor { x: 7, y: 3 }));
+        assert_eq!(tui_meta.cols, Some(140));
+        assert_eq!(tui_meta.cursor_visible, Some(false));
+        assert_eq!(tui_meta.mouse_all, Some(true));
+    }
+
+    #[test]
+    fn release_and_passive_input_parse_cleanly() {
+        assert!(matches!(
+            serde_json::from_str::<LiveClientMessage>(r#"{"type":"release"}"#).unwrap(),
+            LiveClientMessage::Release
+        ));
+        assert!(matches!(
+            serde_json::from_str::<LiveClientMessage>(
+                r#"{"type":"passive_input","bytes_b64":"G1s8NjQ7MTsxTQ=="}"#
+            )
+            .unwrap(),
+            LiveClientMessage::PassiveInput { .. }
+        ));
+    }
+
+    #[test]
+    fn trusted_tui_peer_allows_unix_and_direct_loopback_and_rejects_remote_or_proxied() {
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let empty = HeaderMap::new();
+        let loopback: std::net::SocketAddr = "127.0.0.1:4242".parse().unwrap();
+        let remote: std::net::SocketAddr = "203.0.113.10:5555".parse().unwrap();
+        let unix = ConnectionPeer::UnixOwner { uid: 501 };
+
+        assert!(is_trusted_tui_peer(Some(unix), &empty, &state));
+        assert!(is_trusted_tui_peer(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &empty,
+            &state
+        ));
+        assert!(!is_trusted_tui_peer(
+            Some(ConnectionPeer::Tcp(remote)),
+            &empty,
+            &state
+        ));
+        assert!(!is_trusted_tui_peer(None, &empty, &state));
+
+        let mut proxied_remote = HeaderMap::new();
+        proxied_remote.insert("x-forwarded-for", "203.0.113.10".parse().unwrap());
+        assert!(!is_trusted_tui_peer(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &proxied_remote,
+            &state
+        ));
+
+        let mut proxied_loopback = HeaderMap::new();
+        proxied_loopback.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        assert!(is_trusted_tui_peer_with_proxy(
+            Some(unix),
+            &empty,
+            true,
+            false
+        ));
+        // Behind a tunnel, missing forwarding headers fail closed (matching Ingress::resolve).
+        assert!(!is_trusted_tui_peer_with_proxy(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &empty,
+            true,
+            false
+        ));
+        assert!(is_trusted_tui_peer_with_proxy(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &proxied_loopback,
+            true,
+            false
+        ));
+        assert!(!is_trusted_tui_peer_with_proxy(
+            Some(ConnectionPeer::Tcp(loopback)),
+            &proxied_remote,
+            true,
+            false
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn passive_input_enforces_whitelist_and_blocks_remote_spoofing() {
+        use axum::extract::ConnectInfo;
+        use base64::Engine as _;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let mut instance = crate::session::Instance::new("passive", dir.path().to_str().unwrap());
+        instance.id = format!("passive-test-{}", std::process::id());
+        let tmux_name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        struct KillSessionOnDrop(String);
+        impl Drop for KillSessionOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &self.0])
+                    .output();
+            }
+        }
+        let _cleanup = KillSessionOnDrop(tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                &format!(
+                    "stty raw -echo; printf '\\033[?1000h\\033[?1006h'; exec cat > '{}'",
+                    sink.display()
+                ),
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(&tmux_name);
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let session = crate::tmux::Session::from_name(&tmux_name);
+        // Prevent the server from arming a real `aoe __vt-pipe` subprocess in unit tests
+        // (where `current_exe()` is the test binary). PassiveInput still exercises the real
+        // WebSocket route, peer trust gate, whitelist, and `send_raw_bytes` delivery.
+        assert!(session.claim_vt_owner("tui-vt-test", crate::tmux::VT_OWNER_TTL));
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let make_router = |peer: ConnectionPeer| {
+                let st = Arc::clone(&state);
+                axum::Router::new()
+                    .route(
+                        "/sessions/{id}/live-ws",
+                        axum::routing::get(live_terminal_ws),
+                    )
+                    .layer(axum::middleware::from_fn(
+                        move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                            req.extensions_mut().insert(ConnectInfo(peer));
+                            next.run(req)
+                        },
+                    ))
+                    .with_state(st)
+            };
+
+            let spawn_srv = |peer: ConnectionPeer| async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let router = make_router(peer);
+                let task = tokio::spawn(async move {
+                    let _ = axum::serve(listener, router).await;
+                });
+                (addr, task)
+            };
+
+            let (unix_addr, unix_srv) = spawn_srv(ConnectionPeer::UnixOwner { uid: 501 }).await;
+            let (remote_addr, remote_srv) =
+                spawn_srv(ConnectionPeer::Tcp("203.0.113.10:5555".parse().unwrap())).await;
+
+            let (mut local_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{unix_addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let (mut remote_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{remote_addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+
+            // Wait for both sockets to be live and observe mouse tracking enabled.
+            let _ = until(&mut local_ws, timeout, "local frame mouse=true", |v| {
+                v["type"] == "frame" && v["mouse"] == true
+            })
+            .await;
+            let _ = until(&mut remote_ws, timeout, "remote frame mouse=true", |v| {
+                v["type"] == "frame" && v["mouse"] == true
+            })
+            .await;
+
+            let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+            let passive_msg = |b: &[u8]| {
+                Ws::Text(
+                    serde_json::json!({
+                        "type": "passive_input",
+                        "bytes_b64": b64(b),
+                    })
+                    .to_string()
+                    .into(),
+                )
+            };
+
+            // 1. Local TUI sending disallowed shell text and mixed sequence must be dropped.
+            ws_send(&mut local_ws, passive_msg(b"rm -rf\r")).await;
+            ws_send(&mut local_ws, passive_msg(b"\x1b[<64;1;1Mrm -rf\r")).await;
+            // 2. Remote peer spoofing ?client=tui sending valid SGR wheel must be dropped.
+            ws_send(&mut remote_ws, passive_msg(b"\x1b[<64;2;3M")).await;
+            // 3. Local TUI sending valid SGR wheel and wide-column X10 mouse (0x7f, 0x80)
+            //    must land without taking size_owner.
+            let valid_wheel = b"\x1b[<64;10;5M";
+            let valid_x10_wide = b"\x1b[M\x60\x7f\x80";
+            ws_send(&mut local_ws, passive_msg(valid_wheel)).await;
+            ws_send(&mut local_ws, passive_msg(valid_x10_wide)).await;
+
+            let deadline = std::time::Instant::now() + timeout;
+            let got = loop {
+                let bytes = std::fs::read(&sink).unwrap_or_default();
+                let saw_sgr = bytes.windows(valid_wheel.len()).any(|w| w == valid_wheel);
+                let saw_x10 = bytes
+                    .windows(valid_x10_wide.len())
+                    .any(|w| w == valid_x10_wide);
+                if saw_sgr && saw_x10 {
+                    break bytes;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "valid passive mouse bytes never arrived in sink (sgr={saw_sgr}, x10={saw_x10}); got {bytes:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            assert!(
+                !got.windows(6).any(|w| w == b"rm -rf"),
+                "disallowed payload leaked to pane: {got:?}"
+            );
+            assert!(
+                !got.windows(10).any(|w| w == b"\x1b[<64;2;3M"),
+                "remote spoofed ?client=tui passive input leaked to pane: {got:?}"
+            );
+            assert!(
+                session.size_owner().is_none(),
+                "passive input must not claim @aoe_size_owner"
+            );
+
+            let _ = local_ws.close(None).await;
+            let _ = remote_ws.close(None).await;
+            unix_srv.abort();
+            remote_srv.abort();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn passive_input_drops_mouse_bytes_when_pane_has_no_mouse_tracking() {
+        use axum::extract::ConnectInfo;
+        use base64::Engine as _;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let mut instance = crate::session::Instance::new("nomouse", dir.path().to_str().unwrap());
+        instance.id = format!("nomouse-test-{}", std::process::id());
+        let tmux_name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        struct KillSessionOnDrop(String);
+        impl Drop for KillSessionOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &self.0])
+                    .output();
+            }
+        }
+        let _cleanup = KillSessionOnDrop(tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                &format!("stty raw -echo; exec cat > '{}'", sink.display()),
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(&tmux_name);
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let session = crate::tmux::Session::from_name(&tmux_name);
+        assert!(session.claim_vt_owner("tui-vt-test", crate::tmux::VT_OWNER_TTL));
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let st = Arc::clone(&state);
+            let router = axum::Router::new()
+                .route(
+                    "/sessions/{id}/live-ws",
+                    axum::routing::get(live_terminal_ws),
+                )
+                .layer(axum::middleware::from_fn(
+                    move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(ConnectionPeer::UnixOwner { uid: 501 }));
+                        next.run(req)
+                    },
+                ))
+                .with_state(st);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut ws, timeout, "frame mouse=false", |v| {
+                v["type"] == "frame" && v["mouse"] == false
+            })
+            .await;
+
+            let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+            let passive_msg = |b: &[u8]| {
+                Ws::Text(
+                    serde_json::json!({
+                        "type": "passive_input",
+                        "bytes_b64": b64(b),
+                    })
+                    .to_string()
+                    .into(),
+                )
+            };
+
+            ws_send(&mut ws, passive_msg(b"\x1b[<64;10;5M")).await;
+            ws_send(&mut ws, passive_msg(b"\x1b[M\x60\x7f\x80")).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let got = std::fs::read(&sink).unwrap_or_default();
+            assert!(
+                got.is_empty(),
+                "mouse bytes must be dropped when mouse tracking is off; got {got:?}"
+            );
+
+            let _ = ws.close(None).await;
+            srv.abort();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn passive_input_gates_page_keys_on_alt_screen_and_mixed_payloads_on_both_flags() {
+        use axum::extract::ConnectInfo;
+        use base64::Engine as _;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let mut instance = crate::session::Instance::new("pagegate", dir.path().to_str().unwrap());
+        instance.id = format!("pagegate-test-{}", std::process::id());
+        let tmux_name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        struct KillSessionOnDrop(String);
+        impl Drop for KillSessionOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &self.0])
+                    .output();
+            }
+        }
+        let _cleanup = KillSessionOnDrop(tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                &format!("stty raw -echo; exec cat > '{}'", sink.display()),
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(&tmux_name);
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let session = crate::tmux::Session::from_name(&tmux_name);
+        assert!(session.claim_vt_owner("tui-vt-test", crate::tmux::VT_OWNER_TTL));
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let st = Arc::clone(&state);
+            let router = axum::Router::new()
+                .route(
+                    "/sessions/{id}/live-ws",
+                    axum::routing::get(live_terminal_ws),
+                )
+                .layer(axum::middleware::from_fn(
+                    move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(ConnectionPeer::UnixOwner { uid: 501 }));
+                        next.run(req)
+                    },
+                ))
+                .with_state(st);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut ws, timeout, "frame altScreen=false mouse=false", |v| {
+                v["type"] == "frame" && v["altScreen"] == false && v["mouse"] == false
+            })
+            .await;
+
+            let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+            let passive_msg = |b: &[u8]| {
+                Ws::Text(
+                    serde_json::json!({
+                        "type": "passive_input",
+                        "bytes_b64": b64(b),
+                    })
+                    .to_string()
+                    .into(),
+                )
+            };
+
+            let pgup = b"\x1b[5~";
+            let pgdn = b"\x1b[6~";
+            let mixed = b"\x1b[<64;10;5M\x1b[5~";
+
+            // 1. alt_screen=false, mouse=false: PageUp/PageDown and mixed payload must be dropped.
+            ws_send(&mut ws, passive_msg(pgup)).await;
+            ws_send(&mut ws, passive_msg(pgdn)).await;
+            ws_send(&mut ws, passive_msg(mixed)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let got = std::fs::read(&sink).unwrap_or_default();
+            assert!(
+                got.is_empty(),
+                "PageUp/PageDown and mixed payloads must be dropped when alt_screen=false; got {got:?}"
+            );
+
+            // 2. alt_screen=true, mouse=false: mixed mouse+page payload must still be dropped,
+            //    while bare PageUp/PageDown must be forwarded.
+            let tty_out = crate::tmux::tmux_command()
+                .args(["display-message", "-p", "-t", &target, "#{pane_tty}"])
+                .output()
+                .expect("query pane tty");
+            let tty_path = String::from_utf8_lossy(&tty_out.stdout).trim().to_string();
+            std::fs::write(&tty_path, b"\x1b[?1049h").expect("enable alt screen on pane tty");
+
+            let _ = until(&mut ws, timeout, "frame altScreen=true mouse=false", |v| {
+                v["type"] == "frame" && v["altScreen"] == true && v["mouse"] == false
+            })
+            .await;
+
+            let baseline = std::fs::read(&sink).unwrap_or_default().len();
+            ws_send(&mut ws, passive_msg(mixed)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let after_mixed = std::fs::read(&sink).unwrap_or_default();
+            assert_eq!(
+                after_mixed.len(),
+                baseline,
+                "mixed mouse+page payload must be dropped when mouse=false even if alt_screen=true; got {:?}",
+                &after_mixed[baseline..]
+            );
+
+            ws_send(&mut ws, passive_msg(pgup)).await;
+            ws_send(&mut ws, passive_msg(pgdn)).await;
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let bytes = std::fs::read(&sink).unwrap_or_default();
+                let tail = &bytes[baseline.min(bytes.len())..];
+                let saw_pgup = tail.windows(pgup.len()).any(|w| w == pgup);
+                let saw_pgdn = tail.windows(pgdn.len()).any(|w| w == pgdn);
+                if saw_pgup && saw_pgdn {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "PageUp/PageDown never arrived when alt_screen=true (pgup={saw_pgup}, pgdn={saw_pgdn}); got {tail:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            // 3. alt_screen=false, mouse=true: mixed mouse+page payload must be dropped,
+            //    while pure mouse bytes must be forwarded.
+            let mouse_wheel = b"\x1b[<64;10;5M";
+            std::fs::write(&tty_path, b"\x1b[?1049l\x1b[?1000h\x1b[?1006h")
+                .expect("disable alt screen and enable SGR mouse tracking on pane tty");
+
+            let _ = until(&mut ws, timeout, "frame altScreen=false mouse=true", |v| {
+                v["type"] == "frame" && v["altScreen"] == false && v["mouse"] == true
+            })
+            .await;
+
+            let baseline = std::fs::read(&sink).unwrap_or_default().len();
+            ws_send(&mut ws, passive_msg(mixed)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let after_mixed = std::fs::read(&sink).unwrap_or_default();
+            assert_eq!(
+                after_mixed.len(),
+                baseline,
+                "mixed mouse+page payload must be dropped when alt_screen=false even if mouse=true; got {:?}",
+                &after_mixed[baseline..]
+            );
+
+            ws_send(&mut ws, passive_msg(mouse_wheel)).await;
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let bytes = std::fs::read(&sink).unwrap_or_default();
+                let tail = &bytes[baseline.min(bytes.len())..];
+                if tail.windows(mouse_wheel.len()).any(|w| w == mouse_wheel) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "pure mouse bytes never arrived when alt_screen=false mouse=true; got {tail:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            let _ = ws.close(None).await;
+            srv.abort();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn passive_viewer_disconnect_does_not_broadcast_owner_change_while_owner_disconnect_does() {
+        use axum::extract::ConnectInfo;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut instance =
+            crate::session::Instance::new("owner-bcast", dir.path().to_str().unwrap());
+        instance.id = format!("owner-bcast-{}", std::process::id());
+        let tmux_name = crate::tmux::Session::resolve_name(&instance.id, &instance.title);
+        struct KillSessionOnDrop(String);
+        impl Drop for KillSessionOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &self.0])
+                    .output();
+            }
+        }
+        let _cleanup = KillSessionOnDrop(tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                "exec sleep 30",
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let session = crate::tmux::Session::from_name(&tmux_name);
+        assert!(session.claim_vt_owner("tui-vt-test", crate::tmux::VT_OWNER_TTL));
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+        let mut owner_rx = state.vt_hub.subscribe_owner_changes(&tmux_name);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let st = Arc::clone(&state);
+            let router = axum::Router::new()
+                .route(
+                    "/sessions/{id}/live-ws",
+                    axum::routing::get(live_terminal_ws),
+                )
+                .layer(axum::middleware::from_fn(
+                    move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(ConnectionPeer::UnixOwner { uid: 501 }));
+                        next.run(req)
+                    },
+                ))
+                .with_state(st);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            // 1. Passive viewer connects and disconnects without claiming ownership.
+            let (mut passive_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut passive_ws, timeout, "passive frame", |v| {
+                v["type"] == "frame"
+            })
+            .await;
+            let _ = passive_ws.close(None).await;
+            drop(passive_ws);
+
+            let passive_ev =
+                tokio::time::timeout(Duration::from_millis(250), owner_rx.recv()).await;
+            assert!(
+                passive_ev.is_err(),
+                "passive viewer disconnect must not broadcast owner_changed, got {passive_ev:?}"
+            );
+
+            // 2. Active owner claims and then disconnects; owner_changed must fire.
+            let (mut owner_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut owner_ws, timeout, "owner frame", |v| {
+                v["type"] == "frame"
+            })
+            .await;
+            ws_send(
+                &mut owner_ws,
+                Ws::Text(serde_json::json!({"type": "claim"}).to_string().into()),
+            )
+            .await;
+            let _ = until(&mut owner_ws, timeout, "size_owner true", |v| {
+                v["type"] == "size_owner" && v["is_owner"] == true
+            })
+            .await;
+            let claim_ev = tokio::time::timeout(Duration::from_secs(2), owner_rx.recv())
+                .await
+                .expect("claim must broadcast owner_changed")
+                .expect("owner_rx closed");
+            assert!(
+                claim_ev.starts_with("tui-"),
+                "unexpected claim owner id: {claim_ev}"
+            );
+
+            let _ = owner_ws.close(None).await;
+            drop(owner_ws);
+            let release_ev = tokio::time::timeout(Duration::from_secs(2), owner_rx.recv())
+                .await
+                .expect("owner disconnect must broadcast owner_changed")
+                .expect("owner_rx closed");
+            assert_eq!(release_ev, claim_ev);
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn tui_owner_id_handoff_and_rename_aware_release() {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let mut instance = crate::session::Instance::new("tui-handoff-test", "/tmp");
+        instance.tool = "shell".into();
+        let old_tmux_name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
+        let renamed_title = "tui-handoff-renamed".to_string();
+        let new_tmux_name = crate::tmux::Session::generate_name(&instance.id, &renamed_title);
+        struct KillBoth(String, String);
+        impl Drop for KillBoth {
+            fn drop(&mut self) {
+                for name in [&self.0, &self.1] {
+                    let _ = crate::tmux::tmux_command()
+                        .args(["kill-session", "-t", name])
+                        .output();
+                }
+            }
+        }
+        let _cleanup = KillBoth(old_tmux_name.clone(), new_tmux_name.clone());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &old_tmux_name,
+                "-x",
+                "40",
+                "-y",
+                "6",
+                "exec sleep 30",
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+
+        let session_id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let st = Arc::clone(&state);
+            let router = axum::Router::new()
+                .route(
+                    "/sessions/{id}/live-ws",
+                    axum::routing::get(live_terminal_ws),
+                )
+                .layer(axum::middleware::from_fn(
+                    move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(ConnectionPeer::UnixOwner { uid: 501 }));
+                        next.run(req)
+                    },
+                ))
+                .with_state(st);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            // 1. Trusted TUI claims with explicit owner_id.
+            let (mut ws1, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui&owner_id=tui-999-ws-1"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut ws1, timeout, "ws1 frame", |v| v["type"] == "frame").await;
+            ws_send(
+                &mut ws1,
+                Ws::Text(serde_json::json!({"type": "claim_if_vacant"}).to_string().into()),
+            )
+            .await;
+            let _ = until(&mut ws1, timeout, "ws1 size_owner true", |v| {
+                v["type"] == "size_owner" && v["is_owner"] == true
+            })
+            .await;
+            assert_eq!(
+                crate::tmux::Session::from_name(&old_tmux_name)
+                    .active_size_owner()
+                    .map(|(id, _)| id),
+                Some("tui-999-ws-1".to_string())
+            );
+
+            // 2. Rename tmux session and update AppState instances.
+            let ren = crate::tmux::tmux_command()
+                .args(["rename-session", "-t", &old_tmux_name, &new_tmux_name])
+                .output()
+                .expect("rename tmux session");
+            assert!(ren.status.success());
+            {
+                let mut instances = state.instances.write().await;
+                if let Some(inst) = instances.iter_mut().find(|i| i.id == session_id) {
+                    inst.title = renamed_title.clone();
+                }
+            }
+
+            // 3. Disconnecting ws1 releases its lock on the NEW tmux session name.
+            let _ = ws1.close(None).await;
+            drop(ws1);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline
+                && crate::tmux::Session::from_name(&new_tmux_name)
+                    .active_size_owner()
+                    .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                crate::tmux::Session::from_name(&new_tmux_name)
+                    .active_size_owner()
+                    .is_none(),
+                "disconnecting after rename must release lock on new tmux name"
+            );
+            // Match production `rekey_session`, which refreshes the session cache after rename.
+            crate::tmux::refresh_session_cache();
+
+            // 4. Handoff succeeds when previous tui owner holds the lock.
+            assert!(crate::tmux::Session::from_name(&new_tmux_name)
+                .claim_size_owner("tui-999-ws-1", crate::tmux::SIZE_OWNER_TTL));
+            let (mut ws2, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui&owner_id=tui-999-ws-2&handoff_from=tui-999-ws-1"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut ws2, timeout, "ws2 frame", |v| v["type"] == "frame").await;
+            ws_send(
+                &mut ws2,
+                Ws::Text(serde_json::json!({"type": "claim_if_vacant"}).to_string().into()),
+            )
+            .await;
+            let _ = until(&mut ws2, timeout, "ws2 handoff true", |v| {
+                v["type"] == "size_owner" && v["is_owner"] == true
+            })
+            .await;
+            assert_eq!(
+                crate::tmux::Session::from_name(&new_tmux_name)
+                    .active_size_owner()
+                    .map(|(id, _)| id),
+                Some("tui-999-ws-2".to_string())
+            );
+            let _ = ws2.close(None).await;
+            drop(ws2);
+
+            // 5. Handoff never steals an active Web lock, and untrusted owner_id is ignored.
+            assert!(crate::tmux::Session::from_name(&new_tmux_name).steal_size_owner("live-web-1"));
+            let (mut ws3, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?client=tui&owner_id=tui-999-ws-3&handoff_from=tui-999-ws-1"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut ws3, timeout, "ws3 frame", |v| v["type"] == "frame").await;
+            ws_send(
+                &mut ws3,
+                Ws::Text(serde_json::json!({"type": "claim_if_vacant"}).to_string().into()),
+            )
+            .await;
+            let _ = until(&mut ws3, timeout, "ws3 handoff denied", |v| {
+                v["type"] == "size_owner" && v["is_owner"] == false
+            })
+            .await;
+            assert_eq!(
+                crate::tmux::Session::from_name(&new_tmux_name)
+                    .active_size_owner()
+                    .map(|(id, _)| id),
+                Some("live-web-1".to_string())
+            );
+            let _ = ws3.close(None).await;
+
+            // Untrusted Web connection trying to spoof owner_id=tui-evil gets live-* id.
+            let (mut web_ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://{addr}/sessions/{session_id}/live-ws?owner_id=tui-evil"
+            ))
+            .await
+            .unwrap();
+            let _ = until(&mut web_ws, timeout, "web frame", |v| v["type"] == "frame").await;
+            ws_send(
+                &mut web_ws,
+                Ws::Text(serde_json::json!({"type": "claim"}).to_string().into()),
+            )
+            .await;
+            let _ = until(&mut web_ws, timeout, "web claim true", |v| {
+                v["type"] == "size_owner" && v["is_owner"] == true
+            })
+            .await;
+            let holder = crate::tmux::Session::from_name(&new_tmux_name)
+                .active_size_owner()
+                .map(|(id, _)| id)
+                .unwrap();
+            assert!(
+                holder.starts_with("live-"),
+                "non-tui connection must never adopt client-supplied tui-* owner_id, got {holder}"
+            );
+            let _ = web_ws.close(None).await;
+
+            srv.abort();
+        });
     }
 }

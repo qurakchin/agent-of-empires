@@ -255,12 +255,16 @@ pub fn declared_trust_path(
             .or_else(|| ambient.clone())
             .unwrap_or_else(|| home.join(".claude"));
         let default = crate::session::capture::is_default_claude_store(&store, home);
-        let explicit = crate::session::capture::is_explicit_claude_store_route(
-            &store,
-            home,
-            config_dir,
-            ambient.as_deref(),
-        );
+        let explicit =
+            crate::session::capture::store::declared_store("claude").is_some_and(|declared| {
+                crate::session::capture::store::is_explicit_route(
+                    declared,
+                    &store,
+                    home,
+                    config_dir,
+                    ambient.as_deref(),
+                )
+            });
         return if explicit || !default {
             store.join(&trust.file)
         } else {

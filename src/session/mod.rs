@@ -149,6 +149,7 @@ pub use move_journal::{record as record_move_journal, MoveJournalEntry, MOVE_JOU
 pub(crate) use storage::observe_lock_contention_for_test;
 #[cfg(unix)]
 pub(crate) use storage::replace_file_no_follow_as;
+pub use storage::should_suppress_disk_watch_echo;
 pub use storage::SessionsFileCache;
 pub use storage::{acquire_session_identity_lock, try_acquire_session_identity_lock};
 pub use storage::{

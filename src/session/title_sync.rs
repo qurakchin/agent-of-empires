@@ -9,10 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
-use crate::server::smart_rename::SmartRenameError;
-use crate::server::AppState;
 use crate::session::smart_rename;
 use crate::session::{Instance, Status};
 use crate::tmux::PaneMetadata;
@@ -189,7 +186,7 @@ pub fn resolve_live_title(
 
 /// A pending live-title update `(source_profile, instance_id, new_title)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LiveTitleUpdate {
+pub struct LiveTitleUpdate {
     pub profile: String,
     pub instance_id: String,
     pub title: String,
@@ -200,7 +197,7 @@ pub(crate) struct LiveTitleUpdate {
 /// Fast-path: returns no update (and performs zero locks/writes) for structured
 /// sessions, non-running sessions, manually-renamed sessions, or sessions whose
 /// resolved live title already matches `inst.title`.
-pub(crate) fn collect_live_title_updates(
+pub fn collect_live_title_updates(
     instances: &[Instance],
     pane_metadata: Option<&HashMap<String, PaneMetadata>>,
 ) -> Vec<LiveTitleUpdate> {
@@ -256,55 +253,6 @@ fn collect_live_title_updates_with(
         });
     }
     updates
-}
-
-/// Apply a single live title update through AoE's canonical auto-title transaction
-/// (acquires identity/title/lifecycle locks, checks uniqueness, commits to storage,
-/// adopts into daemon state, and rekeys tmux).
-pub(crate) async fn apply_live_title_update(state: Arc<AppState>, update: LiveTitleUpdate) {
-    match crate::server::smart_rename::apply_live_title_sync(
-        &state,
-        &update.instance_id,
-        &update.profile,
-        update.title.clone(),
-    )
-    .await
-    {
-        Ok(()) => {
-            tracing::debug!(
-                target: "title_sync",
-                session = %update.instance_id,
-                title = %update.title,
-                "synced live conversation title"
-            );
-        }
-        Err(SmartRenameError::Skipped(reason)) => {
-            tracing::debug!(
-                target: "title_sync",
-                session = %update.instance_id,
-                title = %update.title,
-                %reason,
-                "skipped live title sync"
-            );
-        }
-        Err(SmartRenameError::Failed(reason)) => {
-            tracing::warn!(
-                target: "title_sync",
-                session = %update.instance_id,
-                title = %update.title,
-                %reason,
-                "live title sync failed"
-            );
-        }
-        Err(SmartRenameError::TimedOut) => {
-            tracing::warn!(
-                target: "title_sync",
-                session = %update.instance_id,
-                title = %update.title,
-                "live title sync timed out"
-            );
-        }
-    }
 }
 
 #[cfg(test)]

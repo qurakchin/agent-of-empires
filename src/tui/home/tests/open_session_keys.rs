@@ -217,3 +217,33 @@ fn send_message_keeps_buffered_paste_per_session() {
         "the previous target's unsent draft must survive the switch"
     );
 }
+
+#[test]
+#[serial]
+fn route_a_daemon_stream_stays_enabled_under_live_takeover() {
+    use crate::tui::home::live_send::{LiveTakeover, TakenLive};
+    let mut env = create_test_env_empty();
+    env.view.vt_live_enabled = true;
+    env.view.view_mode = crate::tui::home::ViewMode::Structured;
+    env.view.live_send = None;
+    env.view.live_takeover = None;
+
+    assert!(env.view.preview_vt_enabled(Some("pane-a")));
+    assert!(env.view.preview_daemon_stream_enabled());
+
+    // Web live_takeover suppresses local pipe-pane, not Route A daemon WS.
+    env.view.live_takeover = Some(TakenLive {
+        session_id: Some("s1".into()),
+        tmux_name: "pane-a".into(),
+        taker: LiveTakeover::Web,
+    });
+    assert!(!env.view.preview_vt_enabled(Some("pane-a")));
+    assert!(env.view.preview_daemon_stream_enabled());
+
+    // Disabling vt_live or switching to Terminal mode disables Route A daemon WS.
+    env.view.vt_live_enabled = false;
+    assert!(!env.view.preview_daemon_stream_enabled());
+    env.view.vt_live_enabled = true;
+    env.view.view_mode = crate::tui::home::ViewMode::Terminal;
+    assert!(!env.view.preview_daemon_stream_enabled());
+}

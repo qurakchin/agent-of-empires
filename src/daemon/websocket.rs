@@ -51,14 +51,14 @@ impl From<tokio_tungstenite::tungstenite::Error> for WsError {
     }
 }
 
-pub(crate) enum NativeSocket {
+pub enum NativeSocket {
     Unix(Box<WebSocketStream<UnixStream>>),
     Tcp(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
 }
 
 /// Open the native WebSocket, authenticating with the endpoint's bearer
 /// token when it has one.
-pub(crate) async fn connect(
+pub async fn connect(
     endpoint: &DaemonEndpoint,
     path: &str,
     query: Option<&str>,

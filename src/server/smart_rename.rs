@@ -440,6 +440,58 @@ pub(crate) async fn apply_live_title_sync(
     apply_auto_title(state, session_id, profile, Some(title), false).await
 }
 
+/// Apply a single live title update through AoE's canonical auto-title transaction
+/// (acquires identity/title/lifecycle locks, checks uniqueness, commits to storage,
+/// adopts into daemon state, and rekeys tmux).
+pub(crate) async fn apply_live_title_update(
+    state: Arc<AppState>,
+    update: crate::session::title_sync::LiveTitleUpdate,
+) {
+    match apply_live_title_sync(
+        &state,
+        &update.instance_id,
+        &update.profile,
+        update.title.clone(),
+    )
+    .await
+    {
+        Ok(()) => {
+            tracing::debug!(
+                target: "title_sync",
+                session = %update.instance_id,
+                title = %update.title,
+                "synced live conversation title"
+            );
+        }
+        Err(SmartRenameError::Skipped(reason)) => {
+            tracing::debug!(
+                target: "title_sync",
+                session = %update.instance_id,
+                title = %update.title,
+                %reason,
+                "skipped live title sync"
+            );
+        }
+        Err(SmartRenameError::Failed(reason)) => {
+            tracing::warn!(
+                target: "title_sync",
+                session = %update.instance_id,
+                title = %update.title,
+                %reason,
+                "live title sync failed"
+            );
+        }
+        Err(SmartRenameError::TimedOut) => {
+            tracing::warn!(
+                target: "title_sync",
+                session = %update.instance_id,
+                title = %update.title,
+                "live title sync timed out"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
