@@ -1,5 +1,5 @@
 import { it, expect, beforeEach, afterEach, vi } from "vitest";
-import { isSessionActive } from "./session";
+import { isSessionActive, stopCauseOf, STOP_CAUSE_TEXT } from "./session";
 import type { SessionResponse, SessionStatus } from "./types";
 
 const NOW = Date.parse("2026-05-01T12:00:00Z");
@@ -26,4 +26,16 @@ it("isSessionActive counts fresh idle only with a window, and accepts a bare sta
   expect(isSessionActive(session("Idle", WINDOW + 1_000), WINDOW)).toBe(false);
   expect(isSessionActive("Running")).toBe(true);
   expect(isSessionActive("Idle")).toBe(false);
+});
+
+it("stopCauseOf reads only plain Stopped rows with a known cause", () => {
+  expect(stopCauseOf({ status: "Stopped", stop_cause: "user" })).toBe("user");
+  expect(stopCauseOf({ status: "Stopped", stop_cause: "idle_timeout", view: "terminal" })).toBe("idle_timeout");
+  // Older rows, other statuses, structured rows and unknown spellings stay ungated.
+  expect(stopCauseOf({ status: "Stopped" })).toBeNull();
+  expect(stopCauseOf({ status: "Stopped", stop_cause: null })).toBeNull();
+  expect(stopCauseOf({ status: "Idle", stop_cause: "user" })).toBeNull();
+  expect(stopCauseOf({ status: "Stopped", stop_cause: "user", view: "structured" })).toBeNull();
+  expect(stopCauseOf({ status: "Stopped", stop_cause: "bogus" as never })).toBeNull();
+  expect(STOP_CAUSE_TEXT.idle_timeout.phrase).toContain("idle timeout");
 });

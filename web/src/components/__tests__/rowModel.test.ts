@@ -28,6 +28,40 @@ describe("deriveRowModel plugin attention (#4446)", () => {
   });
 });
 
+describe("deriveRowModel stop cause marker", () => {
+  const causeOf = (over: Partial<SessionResponse>) => {
+    const model = derive([makeSession(over)], new Set());
+    return [model.stopCause, model.stopCauseDetail];
+  };
+  it("marks visible plain Stopped rows and keeps the detail for tooltips", () => {
+    expect(causeOf({ status: "Stopped", stop_cause: "user" })).toEqual(["user", "user"]);
+    expect(causeOf({ status: "Stopped", stop_cause: "idle_timeout" })).toEqual(["idle_timeout", "idle_timeout"]);
+    // Old rows and non-Stopped statuses carry neither.
+    expect(causeOf({ status: "Stopped" })).toEqual([null, null]);
+    expect(causeOf({ status: "Idle", stop_cause: "user" })).toEqual([null, null]);
+    // Snoozed and archived rows suppress the visible marker but keep the tooltip detail.
+    expect(causeOf({ status: "Stopped", stop_cause: "user", snoozed_until: "2099-01-01T00:00:00Z" })).toEqual([
+      null,
+      "user",
+    ]);
+    expect(causeOf({ status: "Stopped", stop_cause: "user", archived_at: "2025-01-02T00:00:00Z" })).toEqual([
+      null,
+      "user",
+    ]);
+  });
+  it("keeps structured rows visually unchanged but exposes the tooltip detail", () => {
+    expect(causeOf({ status: "Stopped", stop_cause: "user", view: "structured" })).toEqual([null, "user"]);
+    expect(
+      causeOf({
+        status: "Idle",
+        dormant: true,
+        stop_cause: "idle_timeout",
+        view: "structured",
+      } as Partial<SessionResponse>),
+    ).toEqual([null, "idle_timeout"]);
+  });
+});
+
 describe("rowSubagentGroups", () => {
   const kids = (prefix: string, n: number) =>
     Array.from({ length: n }, (_, i) => ({

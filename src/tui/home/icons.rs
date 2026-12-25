@@ -14,6 +14,10 @@ pub(in crate::tui) const ICON_RUNNING: &str = "⠋";
 pub(in crate::tui) const ICON_WAITING: &str = "⠃";
 /// Idle-reaped structured session; distinct shape so dormancy reads without color.
 pub(in crate::tui) const ICON_DORMANT: &str = "⠶";
+/// Snoozed row logo; paired with the stop-cause logo below.
+pub(in crate::tui) const ICON_SNOOZED: &str = "◔";
+/// Plain Stopped row logo when a manual stop or idle timeout was recorded.
+pub(in crate::tui) const ICON_STOP_CAUSE: &str = "▪";
 pub(in crate::tui) const ICON_DELETING: &str = "✕";
 pub(in crate::tui) const ICON_COLLAPSED: &str = "▶";
 pub(in crate::tui) const ICON_EXPANDED: &str = "▼";

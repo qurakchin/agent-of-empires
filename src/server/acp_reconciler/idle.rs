@@ -941,6 +941,102 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn idle_mark_records_idle_timeout_and_rollback_restores_previous_stop_cause() {
+        use crate::server::managed::with_managed;
+        use crate::session::StopCause;
+
+        with_managed(|managed| {
+            Box::pin(async move {
+                for prior in [None, Some(StopCause::User)] {
+                    let case = if prior.is_some() {
+                        "prior-user"
+                    } else {
+                        "prior-none"
+                    };
+                    let live = managed_idle_session(managed, case).await;
+                    let id = live.id().to_owned();
+                    let state = live.state.clone();
+                    let native_scope = live.client.lease.native_scope().unwrap().unwrap();
+                    let storage = crate::session::Storage::open_reference("test").unwrap();
+                    storage
+                        .update_complete(|rows, _| {
+                            rows.iter_mut().find(|row| row.id == id).unwrap().stop_cause = prior;
+                            Ok(())
+                        })
+                        .unwrap();
+                    state
+                        .instances
+                        .write()
+                        .await
+                        .iter_mut()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .stop_cause = prior;
+
+                    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            match state
+                                .session_service
+                                .mark_idle_dormant(&id, native_scope.clone())
+                                .await
+                            {
+                                Ok(Some(receipt)) => break receipt,
+                                Ok(None) => {}
+                                Err(error)
+                                    if error
+                                        .is::<crate::process::worker_registry::RegistryBusy>() => {}
+                                Err(error) => panic!("idle mark failed: {error:#}"),
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+
+                    let disk_after_mark = storage.load_instances_complete().unwrap();
+                    let disk_row = disk_after_mark.iter().find(|row| row.id == id).unwrap();
+                    assert_eq!(disk_row.stop_cause, Some(StopCause::IdleTimeout), "{case}");
+                    assert!(disk_row.is_idle_dormant(), "{case}");
+                    let mem_after_mark = state
+                        .instances
+                        .read()
+                        .await
+                        .iter()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .stop_cause;
+                    assert_eq!(mem_after_mark, Some(StopCause::IdleTimeout), "{case}");
+
+                    assert!(
+                        state
+                            .session_service
+                            .rollback_idle_dormancy(&id, receipt)
+                            .await
+                            .unwrap(),
+                        "{case}"
+                    );
+
+                    let disk_after_rollback = storage.load_instances_complete().unwrap();
+                    let disk_row = disk_after_rollback.iter().find(|row| row.id == id).unwrap();
+                    assert_eq!(disk_row.stop_cause, prior, "{case}");
+                    assert!(!disk_row.is_idle_dormant(), "{case}");
+                    let mem_after_rollback = state
+                        .instances
+                        .read()
+                        .await
+                        .iter()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .stop_cause;
+                    assert_eq!(mem_after_rollback, prior, "{case}");
+                }
+            })
+        })
+        .await;
+    }
+
     /// An agent-initiated turn after the prompt's own `Stopped` ends on the
     /// cost-bearing marker. Unknown, recent, and waiting work must not close.
     #[tokio::test]

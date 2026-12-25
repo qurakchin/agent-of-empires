@@ -180,6 +180,7 @@ import { usableAgentProfile } from "./lib/agentProfile";
 import { IdleDecayWindowContext, parseIdleDecayWindowMs } from "./lib/idleDecay";
 import { parseUnreadIndicatorEnabled, UnreadIndicatorContext, useUnreadIndicatorEnabled } from "./lib/unreadIndicator";
 import { parseSessionRowTagMode, SessionRowTagContext, type SessionRowTagMode } from "./lib/sessionRowTag";
+import { parseConfirmStartStopped, ConfirmStartStoppedContext } from "./lib/confirmStartStopped";
 import {
   LOADING_PANELS,
   PanelDefaultsContext,
@@ -451,6 +452,7 @@ export default function App() {
   const [idleDecayWindowMs, setIdleDecayWindowMs] = useState(IDLE_DECAY_WINDOW_MS);
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
+  const [confirmStartStopped, setConfirmStartStopped] = useState(true);
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
   const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
   const [sidebarCountsShown, setSidebarCountsShown] = useState(true);
@@ -461,6 +463,7 @@ export default function App() {
     setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
     setUnreadIndicatorEnabled(parseUnreadIndicatorEnabled(settings));
     setSessionRowTagMode(parseSessionRowTagMode(settings));
+    setConfirmStartStopped(parseConfirmStartStopped(settings));
     setSystemHealthEnabled(parseSystemHealthEnabled(settings));
     setPanelDefaults(parsePanelDefaults(settings));
     setSidebarCountsShown(parseSidebarCountsShown(settings));
@@ -588,26 +591,28 @@ export default function App() {
     <IdleDecayWindowContext.Provider value={idleDecayWindowMs}>
       <UnreadIndicatorContext.Provider value={unreadIndicatorEnabled}>
         <SessionRowTagContext.Provider value={sessionRowTagMode}>
-          <SystemHealthEnabledContext.Provider value={systemHealthEnabled}>
-            <PanelDefaultsContext.Provider value={panelDefaults}>
-              <MobileKeyBarContext.Provider value={mobileKeyBar}>
-                {/* PluginUiProvider must sit above AppContent: AppContent itself reads
-                  the plugin UI snapshot (usePluginPanes), so the provider can't live
-                  inside its own return. */}
-                <PluginUiProvider>
-                  <SidebarCountsShownContext.Provider value={sidebarCountsShown}>
-                    <AppContent
-                      loginRequired={loginRequired}
-                      onLogout={handleLogout}
-                      resolvedTheme={resolvedTheme}
-                      servers={servers}
-                    />
-                  </SidebarCountsShownContext.Provider>
-                </PluginUiProvider>
-                <ElevationPrompt />
-              </MobileKeyBarContext.Provider>
-            </PanelDefaultsContext.Provider>
-          </SystemHealthEnabledContext.Provider>
+          <ConfirmStartStoppedContext.Provider value={confirmStartStopped}>
+            <SystemHealthEnabledContext.Provider value={systemHealthEnabled}>
+              <PanelDefaultsContext.Provider value={panelDefaults}>
+                <MobileKeyBarContext.Provider value={mobileKeyBar}>
+                  {/* PluginUiProvider must sit above AppContent: AppContent itself reads
+                    the plugin UI snapshot (usePluginPanes), so the provider can't live
+                    inside its own return. */}
+                  <PluginUiProvider>
+                    <SidebarCountsShownContext.Provider value={sidebarCountsShown}>
+                      <AppContent
+                        loginRequired={loginRequired}
+                        onLogout={handleLogout}
+                        resolvedTheme={resolvedTheme}
+                        servers={servers}
+                      />
+                    </SidebarCountsShownContext.Provider>
+                  </PluginUiProvider>
+                  <ElevationPrompt />
+                </MobileKeyBarContext.Provider>
+              </PanelDefaultsContext.Provider>
+            </SystemHealthEnabledContext.Provider>
+          </ConfirmStartStoppedContext.Provider>
         </SessionRowTagContext.Provider>
       </UnreadIndicatorContext.Provider>
     </IdleDecayWindowContext.Provider>

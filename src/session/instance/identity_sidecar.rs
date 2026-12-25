@@ -616,7 +616,7 @@ mod tests {
         let parent =
             publish_host_pi_transcript(&inst.id, "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", &root);
         let parent_bytes = std::fs::read(&parent).unwrap();
-        reloaded.stop().unwrap();
+        reloaded.stop(crate::session::StopCause::User).unwrap();
         let stopped = storage.load().unwrap().remove(0);
         assert_eq!(stopped.status, Status::Stopped);
         assert_eq!(stopped.agent_session_id.as_deref(), Some(sid));

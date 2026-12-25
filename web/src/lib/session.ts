@@ -1,4 +1,4 @@
-import type { SessionResponse, SessionStatus } from "./types";
+import type { SessionResponse, SessionStatus, StopCause } from "./types";
 
 /** Freshness window for Stop-hooked Idle sessions; 0 (off) mirrors the Rust `theme.idle_decay_minutes` default. */
 export const IDLE_DECAY_WINDOW_MS = 0;
@@ -73,6 +73,20 @@ export function getStatusTextClass(
     return "text-status-fresh-idle";
   }
   return STATUS_TEXT_CLASS[session.status] ?? "text-status-idle";
+}
+
+/** How a recorded stop cause reads in the sidebar: short chip text, tooltip label and prose phrase. */
+export const STOP_CAUSE_TEXT: Record<StopCause, { short: string; label: string; phrase: string }> = {
+  user: { short: "stopped", label: "Stopped manually", phrase: "stopped manually" },
+  idle_timeout: { short: "timeout", label: "Stopped after idle timeout", phrase: "stopped after the idle timeout" },
+};
+
+/** The recorded cause a plain Terminal-view row marks and gates on. Structured rows keep their
+ *  existing dormant/Stopped visuals and never gate; older rows without a cause are ignored. */
+export function stopCauseOf(session: Pick<SessionResponse, "status" | "stop_cause" | "view">): StopCause | null {
+  if (session.status !== "Stopped" || session.view === "structured") return null;
+  const cause = session.stop_cause;
+  return cause === "user" || cause === "idle_timeout" ? cause : null;
 }
 
 /** Fresh-idle counts as active. */

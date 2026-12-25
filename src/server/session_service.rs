@@ -217,6 +217,8 @@ fn enqueue_row(
 
 pub(crate) struct IdleDormancy {
     pub stamp: crate::time::Timestamp,
+    previous_stop_cause: Option<crate::session::StopCause>,
+    previous_disk_stop_cause: Option<crate::session::StopCause>,
     context: crate::acp::state::NativeEventContext,
     storage: crate::session::Storage,
     _transaction: PersistedMutation,
@@ -3891,6 +3893,8 @@ impl SessionService {
             {
                 return Ok(None);
             }
+            let previous_stop_cause = row.stop_cause;
+            let mut previous_disk_stop_cause = None;
             let saved = storage.update_complete(|rows, _| {
                 let persisted = rows
                     .iter_mut()
@@ -3903,7 +3907,9 @@ impl SessionService {
                         && persisted.queued_prompts.is_empty(),
                     IdleDormancyDeclined
                 );
+                previous_disk_stop_cause = persisted.stop_cause;
                 persisted.idle_dormant_since = Some(stamp);
+                persisted.stop_cause = Some(crate::session::StopCause::IdleTimeout);
                 Ok(())
             });
             if let Err(error) = saved {
@@ -3923,6 +3929,7 @@ impl SessionService {
                         IdleDormancyDeclined
                     );
                     row.idle_dormant_since = None;
+                    row.stop_cause = previous_disk_stop_cause;
                     Ok(())
                 }) {
                     if !rollback_error.is::<IdleDormancyDeclined>() {
@@ -3933,10 +3940,13 @@ impl SessionService {
                 return Err(error);
             }
             row.idle_dormant_since = Some(stamp);
+            row.stop_cause = Some(crate::session::StopCause::IdleTimeout);
             service.invalidate_disk_snapshots();
             state.runtime.request_publish();
             Ok(Some(IdleDormancy {
                 stamp,
+                previous_stop_cause,
+                previous_disk_stop_cause,
                 context: scope.context,
                 storage,
                 _transaction: PersistedMutation {
@@ -3981,6 +3991,7 @@ impl SessionService {
                     IdleDormancyDeclined
                 );
                 persisted.idle_dormant_since = None;
+                persisted.stop_cause = receipt.previous_disk_stop_cause;
                 Ok(())
             });
             if let Err(error) = saved {
@@ -3991,6 +4002,7 @@ impl SessionService {
                 };
             }
             row.idle_dormant_since = None;
+            row.stop_cause = receipt.previous_stop_cause;
             service.invalidate_disk_snapshots();
             state.runtime.request_publish();
             Ok(true)
