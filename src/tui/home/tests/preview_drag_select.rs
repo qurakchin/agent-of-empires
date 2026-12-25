@@ -7,7 +7,11 @@
 
 use super::*;
 use crate::session::config::SidebarPosition;
-use crate::tui::home::{live_send::LiveSendState, PreviewSelection, PreviewTextView};
+use crate::tui::components::preview::{agent_info_height, terminal_info_height};
+use crate::tui::components::text::line_columns;
+use crate::tui::home::{
+    live_send::LiveSendState, InfoSelection, PreviewInfoText, PreviewSelection, PreviewTextView,
+};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Text};
 
@@ -234,4 +238,126 @@ fn full_render_pipeline_captures_copy_text_after_finalize() {
             .expect("render should have captured selection text");
         assert_eq!(copied, "alpha");
     }
+}
+
+#[test]
+#[serial]
+fn info_header_shows_native_session_id_without_changing_height() {
+    use crate::session::PanePresence;
+    use crate::tui::components::preview::{agent_info_lines, terminal_info_lines};
+    use crate::tui::styles::load_theme;
+    use std::time::Duration;
+
+    let theme = load_theme("empire");
+    let mut inst = crate::session::Instance::new("demo", "/tmp/demo");
+    inst.agent_session_id = Some("native-session-40".to_string());
+    let lines = agent_info_lines(&inst, &theme, Duration::from_secs(60));
+    assert_eq!(lines.len(), agent_info_height(&inst) as usize);
+    let id_row = line_columns(&lines[3], 80).text;
+    assert!(id_row.contains("ID:"), "{id_row:?}");
+    assert!(id_row.contains("native-session-40"), "{id_row:?}");
+
+    // A missing id keeps the row with a placeholder so height never jumps.
+    inst.agent_session_id = None;
+    let empty = agent_info_lines(&inst, &theme, Duration::from_secs(60));
+    assert_eq!(empty.len(), agent_info_height(&inst) as usize);
+    assert!(line_columns(&empty[3], 80).text.contains('—'));
+
+    // The terminal view uses the same row and height contract.
+    let term = terminal_info_lines(&inst, PanePresence::Alive, &theme);
+    assert_eq!(term.len(), terminal_info_height(&inst) as usize);
+    assert!(line_columns(&term[3], 80).text.contains("ID:"));
+}
+
+#[test]
+#[serial]
+fn dragging_info_rows_copies_text_without_starting_an_output_selection() {
+    use crate::tui::styles::load_theme;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut env = create_test_env_with_sessions(1);
+    let session_id = env.view.selected_session.clone().unwrap();
+    env.view.mutate_instance(&session_id, |inst| {
+        inst.agent_session_id = Some("native-session-40".to_string());
+    });
+    let theme = load_theme("empire");
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let render = |term: &mut Terminal<TestBackend>, view: &mut crate::tui::home::HomeView| {
+        term.draw(|f| {
+            let area = f.area();
+            view.render(f, area, &theme, None);
+        })
+        .unwrap();
+    };
+
+    render(&mut terminal, &mut env.view);
+    assert!(
+        env.view.preview_info.is_some(),
+        "the info header is painted with the preview"
+    );
+    let pane = env.view.preview_info.as_ref().unwrap().pane;
+    assert!(pane.height >= 4);
+    let row_text: Vec<String> = env
+        .view
+        .preview_info
+        .as_ref()
+        .unwrap()
+        .lines
+        .iter()
+        .map(|line| line.text.clone())
+        .collect();
+    let id_row = row_text
+        .iter()
+        .position(|text| text.contains("native-session-40"))
+        .expect("id row painted");
+    let id_col_off = row_text[id_row]
+        .find("native-session-40")
+        .expect("id starts on the row") as u16;
+    let start_col = pane.x + id_col_off;
+    let end_col = start_col + "native-session-40".len() as u16 - 1;
+    let row_y = pane.y + id_row as u16;
+
+    assert!(env.view.handle_drag_start(start_col, row_y));
+    assert!(env.view.handle_drag_move(end_col, row_y));
+    assert!(env.view.handle_drag_end());
+    assert!(env.view.info_selection.is_some());
+    assert!(
+        env.view.preview_selection.is_none(),
+        "info drag must not arm the output selection (which would freeze live output)"
+    );
+    assert!(env.view.preview_copy_pending);
+
+    render(&mut terminal, &mut env.view);
+    assert_eq!(
+        env.view.take_preview_copy_text().as_deref(),
+        Some("native-session-40")
+    );
+    assert_eq!(env.view.preview_scroll_offset, 0);
+    assert!(env.view.drag_state.is_none());
+}
+
+#[test]
+#[serial]
+fn info_selection_slices_wide_characters_by_display_column() {
+    let pane = Rect::new(10, 2, 20, 3);
+    let lines = vec![
+        Line::from("ID:  会话abc"),
+        Line::from("Path: 中文路径"),
+        Line::from("blank"),
+    ];
+    let info = PreviewInfoText::from_lines(pane, &lines);
+    let mut env = create_test_env_empty();
+    env.view.preview_info = Some(info);
+    // Select "会话abc" on the first row: "ID:  " takes columns 0..5, the two wide
+    // characters 5..9, then "abc" 9..12.
+    env.view.info_selection = Some(InfoSelection {
+        anchor: (5, 0),
+        extent: (11, 0),
+        finalized: true,
+    });
+    assert_eq!(
+        env.view.extract_info_selection_text().as_deref(),
+        Some("会话abc")
+    );
 }
