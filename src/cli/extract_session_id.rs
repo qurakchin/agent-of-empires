@@ -86,40 +86,58 @@ fn fired_by_pane_agent() -> bool {
     let (Some(agent_pid), Some(agent_bin)) = (agent_pid, agent_bin) else {
         return true;
     };
-    // A launch under another name (`company-codex` running Codex) is the agent too.
+    // A launch under another name (`company-codex` running Codex, or a PTY wrapper like
+    // `zcc`/`zagy` spawning `claude`/`agy` as its direct child) is the pane's agent too.
     let program = std::env::var("AOE_AGENT_PROGRAM")
         .ok()
         .filter(|program| !program.is_empty());
-    let mut names = crate::agents::binary_family(&agent_bin);
-    names.extend(program.as_deref());
+    let agent_names = crate::agents::binary_family(&agent_bin);
+    let program = program.filter(|program| !agent_names.contains(&program.as_str()));
     walk_reaches_single_agent(
         std::os::unix::process::parent_id(),
         agent_pid,
-        &names,
+        &agent_names,
+        program.as_deref(),
         crate::process::parent_and_argv0,
     )
 }
 
 /// Whether the walk from the hook up to the launched agent meets at most one process named like
 /// the agent, i.e. the hook was fired by the pane's own agent rather than a nested copy.
+///
+/// When a PTY wrapper (`program`, e.g. `zcc` or `zagy`) runs at `agent_pid` and spawns
+/// one of `agent_names` (`claude`, `agy`, etc.) as its direct child (`ppid == agent_pid`), both
+/// processes are part of the same single pane agent and must not be double-counted. In contrast, a
+/// renamed outer agent binary (`company-codex` at `agent_pid`) that invokes a shell tool (`bash`)
+/// which spawns a nested `codex` has `codex`'s parent != `agent_pid`, so both are counted and the
+/// nested hook is still rejected.
 fn walk_reaches_single_agent(
     start: u32,
     agent_pid: u32,
     agent_names: &[&str],
+    program: Option<&str>,
     parent_and_argv0: impl Fn(u32) -> Option<(u32, String)>,
 ) -> bool {
     let mut pid = start;
-    let mut agents = 0;
+    let mut agents = 0usize;
+    let mut agent_bin_direct_child_of_root = false;
     for hop in 0..MAX_ANCESTORS {
         let Some((ppid, argv0)) = parent_and_argv0(pid) else {
             return hop == 0;
         };
-        if std::path::Path::new(&argv0)
+        let basename = std::path::Path::new(&argv0)
             .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| agent_names.contains(&name))
-        {
+            .and_then(|name| name.to_str());
+        if basename.is_some_and(|name| agent_names.contains(&name)) {
             agents += 1;
+            if ppid == agent_pid {
+                agent_bin_direct_child_of_root = true;
+            }
+        } else if program.is_some_and(|prog| basename == Some(prog)) {
+            let is_direct_wrapper = pid == agent_pid && agent_bin_direct_child_of_root;
+            if !is_direct_wrapper {
+                agents += 1;
+            }
         }
         if pid == agent_pid {
             return agents <= 1;
@@ -268,6 +286,17 @@ fn run_inner<R: Read>(
             hermes_foreground_session_id(&value)
                 .ok_or_else(|| anyhow!("payload is not from the Hermes foreground agent"))?
         }
+        crate::agents::HookIdentityField::AntigravityConversationId => {
+            match antigravity_conversation_id(&value) {
+                AntigravityIdResult::Foreground(sid) => sid,
+                AntigravityIdResult::Subagent => return Ok(()),
+                AntigravityIdResult::Missing => {
+                    return Err(anyhow!(
+                        "payload has no top-level string conversationId or conversation_id"
+                    ));
+                }
+            }
+        }
     };
     if !crate::session::capture::is_valid_session_id(sid) {
         return Err(anyhow!("payload contains an unsafe native session id"));
@@ -292,6 +321,42 @@ fn hermes_foreground_session_id(value: &serde_json::Value) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     (digits(date, 8) && digits(time, 6) && lower_hex).then_some(sid)
+}
+
+enum AntigravityIdResult<'a> {
+    Foreground(&'a str),
+    Subagent,
+    Missing,
+}
+
+fn antigravity_conversation_id(value: &serde_json::Value) -> AntigravityIdResult<'_> {
+    let is_subagent = value
+        .get("isSubagent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || value
+            .get("is_subagent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || value
+            .get("parentConversationId")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        || value
+            .get("parent_conversation_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+    if is_subagent {
+        return AntigravityIdResult::Subagent;
+    }
+    match value
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .or_else(|| value.get("conversation_id").and_then(|v| v.as_str()))
+    {
+        Some(sid) => AntigravityIdResult::Foreground(sid),
+        None => AntigravityIdResult::Missing,
+    }
 }
 
 #[cfg(test)]
@@ -411,7 +476,7 @@ mod tests {
                 .collect();
             let lookup = |pid| table.get(&pid).cloned();
             assert_eq!(
-                walk_reaches_single_agent(10, agent_pid, &["claude"], lookup),
+                walk_reaches_single_agent(10, agent_pid, &["claude"], None, lookup),
                 owned,
                 "{name}"
             );
@@ -423,22 +488,23 @@ mod tests {
     #[test]
     fn a_renamed_outer_agent_still_counts_on_the_walk() {
         type Chain = &'static [(u32, u32, &'static str)];
-        let renamed: &[&str] = &["codex", "company-codex"];
         let cursor = crate::agents::binary_family("cursor-agent");
         assert_eq!(cursor, ["cursor-agent", "agent"]);
         assert_eq!(crate::agents::binary_family("agent"), cursor);
         assert_eq!(crate::agents::binary_family("codex"), ["codex"]);
-        let cases: [(&str, &[&str], u32, Chain, bool); 6] = [
+        let cases: [(&str, &[&str], Option<&str>, u32, Chain, bool); 6] = [
             (
                 "the renamed outer agent publishes",
-                renamed,
+                &["codex"],
+                Some("company-codex"),
                 9,
                 &[(10, 9, "sh"), (9, 1, "/opt/bin/company-codex")],
                 true,
             ),
             (
                 "nested codex exec under the renamed outer agent",
-                renamed,
+                &["codex"],
+                Some("company-codex"),
                 7,
                 &[
                     (10, 9, "sh"),
@@ -450,7 +516,8 @@ mod tests {
             ),
             (
                 "a wrapper script that runs codex as a child",
-                renamed,
+                &["codex"],
+                Some("company-codex"),
                 8,
                 &[(10, 9, "sh"), (9, 8, "codex"), (8, 1, "/bin/sh")],
                 true,
@@ -458,6 +525,7 @@ mod tests {
             (
                 "a nested cursor-agent in a pane launched as agent",
                 &cursor,
+                None,
                 7,
                 &[
                     (10, 9, "sh"),
@@ -470,6 +538,7 @@ mod tests {
             (
                 "a nested agent in a pane launched as cursor-agent",
                 &cursor,
+                None,
                 7,
                 &[
                     (10, 9, "sh"),
@@ -483,6 +552,7 @@ mod tests {
                 // What the walk saw before the launch named its program.
                 "without the program name the nested codex passed",
                 &["codex"],
+                None,
                 7,
                 &[
                     (10, 9, "sh"),
@@ -493,18 +563,109 @@ mod tests {
                 true,
             ),
         ];
-        for (name, names, agent_pid, chain, owned) in cases {
+        for (name, agent_names, program, agent_pid, chain, owned) in cases {
             let table: std::collections::HashMap<u32, (u32, String)> = chain
                 .iter()
                 .map(|(pid, ppid, argv0)| (*pid, (*ppid, argv0.to_string())))
                 .collect();
             let lookup = |pid| table.get(&pid).cloned();
             assert_eq!(
-                walk_reaches_single_agent(10, agent_pid, names, lookup),
+                walk_reaches_single_agent(10, agent_pid, agent_names, program, lookup),
                 owned,
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn pty_wrapper_spawning_direct_agent_child_is_accepted_while_nested_is_rejected() {
+        type Chain = &'static [(u32, u32, &'static str)];
+        let cases: [(&str, &str, Option<&str>, u32, Chain, bool); 4] = [
+            (
+                "zcc directly spawns claude",
+                "claude",
+                Some("zcc"),
+                8,
+                &[(10, 9, "sh"), (9, 8, "claude"), (8, 1, "/Users/me/bin/zcc")],
+                true,
+            ),
+            (
+                "zagy directly spawns agy",
+                "agy",
+                Some("zagy"),
+                8,
+                &[(10, 9, "sh"), (9, 8, "agy"), (8, 1, "/Users/me/bin/zagy")],
+                true,
+            ),
+            (
+                "nested claude under zcc -> claude -> bash -> claude",
+                "claude",
+                Some("zcc"),
+                6,
+                &[
+                    (10, 9, "sh"),
+                    (9, 8, "claude"),
+                    (8, 7, "bash"),
+                    (7, 6, "claude"),
+                    (6, 1, "/Users/me/bin/zcc"),
+                ],
+                false,
+            ),
+            (
+                "nested agy under zagy -> agy -> bash -> agy",
+                "agy",
+                Some("zagy"),
+                6,
+                &[
+                    (10, 9, "sh"),
+                    (9, 8, "agy"),
+                    (8, 7, "bash"),
+                    (7, 6, "agy"),
+                    (6, 1, "/Users/me/bin/zagy"),
+                ],
+                false,
+            ),
+        ];
+        for (name, agent_bin, program, agent_pid, chain, owned) in cases {
+            let table: std::collections::HashMap<u32, (u32, String)> = chain
+                .iter()
+                .map(|(pid, ppid, argv0)| (*pid, (*ppid, argv0.to_string())))
+                .collect();
+            let lookup = |pid| table.get(&pid).cloned();
+            assert_eq!(
+                walk_reaches_single_agent(10, agent_pid, &[agent_bin], program, lookup),
+                owned,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn antigravity_identity_extracts_camel_or_snake_and_skips_subagents() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        let field = crate::agents::HookIdentityField::AntigravityConversationId;
+
+        let camel = format!(r#"{{"conversationId":"{UUID}","isSubagent":false}}"#);
+        run_inner(camel.as_bytes(), "agy_camel", field, None).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_camel").as_deref(), Some(UUID));
+
+        let snake = format!(r#"{{"conversation_id":"{OTHER}"}}"#);
+        run_inner(snake.as_bytes(), "agy_snake", field, None).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_snake").as_deref(), Some(OTHER));
+
+        // Subagent payloads succeed silently without overwriting the foreground id.
+        let sub1 = format!(r#"{{"conversationId":"{OTHER}","isSubagent":true}}"#);
+        run_inner(sub1.as_bytes(), "agy_camel", field, None).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_camel").as_deref(), Some(UUID));
+
+        let sub2 = format!(r#"{{"conversationId":"{OTHER}","parentConversationId":"{UUID}"}}"#);
+        run_inner(sub2.as_bytes(), "agy_camel", field, None).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_camel").as_deref(), Some(UUID));
+
+        let sub3 = format!(r#"{{"conversation_id":"{OTHER}","parent_conversation_id":"{UUID}"}}"#);
+        run_inner(sub3.as_bytes(), "agy_camel", field, None).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_camel").as_deref(), Some(UUID));
     }
 
     #[test]

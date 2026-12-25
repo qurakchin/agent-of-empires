@@ -61,6 +61,8 @@ pub enum ContextMenuAction {
     RetryTrash,
     /// Set the session's own `mcp.access` layer to the level the row names.
     SetMcpAccess(aoe_daemon_client::McpAccess),
+    /// Turn YOLO mode (skip permission prompts) on or off; applies on the next start.
+    SetYolo(bool),
 }
 
 impl ContextMenuAction {
@@ -279,6 +281,24 @@ impl ContextMenuDialog {
             self.items
                 .push((ContextMenuAction::OpenSource(index), label));
         }
+        self
+    }
+
+    /// Adds the row that flips the session's YOLO mode, labelled with the state it lands on.
+    pub fn with_yolo(mut self, session_id: &str, yolo: bool) -> Self {
+        self.reach_target = Some(session_id.to_owned());
+        let label = if yolo {
+            "YOLO: turn off (next start)"
+        } else {
+            "YOLO: turn on (next start)"
+        };
+        let at = self
+            .items
+            .iter()
+            .position(|(action, _)| *action == ContextMenuAction::SwitchView)
+            .unwrap_or(self.items.len());
+        self.items
+            .insert(at, (ContextMenuAction::SetYolo(!yolo), label));
         self
     }
 

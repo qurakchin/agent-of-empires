@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { altPrintableMetaKey } from "./keySequences";
+import { altPrintableMetaKey, controlCode, controlCodeFromKeyEvent } from "./keySequences";
 
 describe("altPrintableMetaKey", () => {
   it.each([
@@ -15,5 +15,39 @@ describe("altPrintableMetaKey", () => {
     ["macOS dead key", { key: "Dead", code: "KeyE", shiftKey: false }, true, null],
   ])("%s", (_name, event, isMac, expected) => {
     expect(altPrintableMetaKey(event, null, isMac)).toBe(expected);
+  });
+});
+
+describe("controlCode", () => {
+  it.each([
+    ["lowercase letter", "c", "\x03"],
+    ["uppercase letter", "A", "\x01"],
+    ["last letter", "z", "\x1a"],
+    ["at sign", "@", "\x00"],
+    ["left bracket", "[", "\x1b"],
+    ["backslash", "\\", "\x1c"],
+    ["right bracket", "]", "\x1d"],
+    ["caret", "^", "\x1e"],
+    ["underscore", "_", "\x1f"],
+    ["digit", "1", null],
+    ["right brace", "}", null],
+    ["full-width bracket", "】", null],
+    ["empty string", "", null],
+    ["multi-char key", "Enter", null],
+  ])("%s", (_name, key, expected) => {
+    expect(controlCode(key)).toBe(expected);
+  });
+});
+
+describe("controlCodeFromKeyEvent", () => {
+  it.each([
+    ["English Ctrl+]", { key: "]", code: "BracketRight", shiftKey: false }, "\x1d"],
+    ["Chinese IME Ctrl+]", { key: "】", code: "BracketRight", shiftKey: false }, "\x1d"],
+    ["IME Process Ctrl+]", { key: "Process", code: "BracketRight", shiftKey: false }, "\x1d"],
+    ["Chinese IME Ctrl+[", { key: "【", code: "BracketLeft", shiftKey: false }, "\x1b"],
+    ["Chinese IME Ctrl+\\", { key: "、", code: "Backslash", shiftKey: false }, "\x1c"],
+    ["shifted Ctrl+Shift+] does not fall back", { key: "}", code: "BracketRight", shiftKey: true }, null],
+  ])("%s", (_name, event, expected) => {
+    expect(controlCodeFromKeyEvent(event)).toBe(expected);
   });
 });

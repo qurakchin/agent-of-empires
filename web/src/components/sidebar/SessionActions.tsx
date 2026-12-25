@@ -9,6 +9,7 @@ import {
   updateSessionGroup,
   removeSessionLink,
   saveSessionMcpAccess,
+  saveSessionYolo,
   fetchSessionSurfaces,
   type SessionMutation,
   type SessionSurfaces,
@@ -390,6 +391,13 @@ function buildRowActions(
     addProject: after(openAttach),
     editGroup: after(() => setModal("group")),
     editMcpAccess: after(() => setModal("mcpAccess")),
+    toggleYolo: after(async () => {
+      const session = model.firstSession;
+      if (!session) return;
+      const mutation = await saveSessionYolo(session.id, !session.yolo_mode);
+      if (mutation) props.onSessionMutation(mutation);
+      else reportError("Could not change YOLO mode. Please try again.");
+    }),
     switchView: afterTarget("switchView", (s) => {
       void props.onSwitchView?.(s.id, offerFor(s) === "structured", deviceLocalFor(s));
     }),

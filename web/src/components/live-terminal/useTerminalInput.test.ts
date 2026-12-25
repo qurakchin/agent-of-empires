@@ -62,3 +62,55 @@ describe("useTerminalInput Tab escape", () => {
     }
   });
 });
+
+describe("useTerminalInput Ctrl+] chords", () => {
+  it("sends ^] for both English and Chinese IME Ctrl+] while leaving Ctrl+V native", () => {
+    const input = document.createElement("textarea");
+    document.body.append(input);
+    const sendData = vi.fn((_data: string) => true);
+    const { result } = renderHook(() =>
+      useTerminalInput({
+        active: true,
+        inputRef: { current: input },
+        ctrlActiveRef: { current: false },
+        clearCtrl: () => {},
+        sendData,
+        sendPaste: () => true,
+        uploadPastedImage: async () => null,
+        captureWriteAdmission: () => () => true,
+      }),
+    );
+
+    const english = new KeyboardEvent("keydown", {
+      key: "]",
+      code: "BracketRight",
+      ctrlKey: true,
+      cancelable: true,
+    });
+    result.current.onKeyDown(english);
+    expect(english.defaultPrevented).toBe(true);
+    expect(sendData).toHaveBeenCalledWith("\x1d");
+
+    sendData.mockClear();
+    const chineseIme = new KeyboardEvent("keydown", {
+      key: "】",
+      code: "BracketRight",
+      ctrlKey: true,
+      cancelable: true,
+    });
+    result.current.onKeyDown(chineseIme);
+    expect(chineseIme.defaultPrevented).toBe(true);
+    expect(sendData).toHaveBeenCalledWith("\x1d");
+
+    sendData.mockClear();
+    const paste = new KeyboardEvent("keydown", {
+      key: "v",
+      code: "KeyV",
+      ctrlKey: true,
+      cancelable: true,
+    });
+    result.current.onKeyDown(paste);
+    expect(paste.defaultPrevented).toBe(false);
+    expect(sendData).not.toHaveBeenCalled();
+  });
+});

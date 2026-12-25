@@ -12,6 +12,7 @@ import { IS_MAC } from "../../lib/shortcuts";
 import {
   altPrintableMetaKey,
   controlCode,
+  controlCodeFromKeyEvent,
   escapePastePath,
   specialKeySequence,
   type KeyboardLayoutReader,
@@ -147,8 +148,9 @@ export function useTerminalInput({
         if (text) void writeClipboard(text);
         return;
       }
-      // Hardware Ctrl+letter chords, except Ctrl+V, which stays the native paste.
-      const ctrl = e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() !== "v" ? controlCode(e.key) : null;
+      // Hardware Ctrl+letter/symbol chords, except Ctrl+V, which stays the native paste.
+      const ctrl =
+        e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() !== "v" ? controlCodeFromKeyEvent(e) : null;
       if (ctrl) {
         e.preventDefault();
         invalidateRetainedImeContext(textareaOf(e));

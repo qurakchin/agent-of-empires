@@ -55,6 +55,7 @@ pub mod sync;
 pub mod test_support;
 #[cfg(test)]
 pub(crate) use instance::persisted_sample::instance as persisted_instance_sample;
+pub mod title_sync;
 pub mod trash;
 pub mod unused;
 pub mod worktree_edit;

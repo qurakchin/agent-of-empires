@@ -112,6 +112,26 @@ pub fn is_always_yolo(name: &str) -> bool {
         .is_some_and(YoloMode::always_on)
 }
 
+/// Whether `command` is a known transparent PTY wrapper for `tool` that preserves
+/// the underlying agent's terminal UI, ready markers, and input box.
+pub(crate) fn is_transparent_agent_wrapper(tool: &str, command: &str) -> bool {
+    let Some(first) = command.split_whitespace().next() else {
+        return false;
+    };
+    let Some(base) = std::path::Path::new(first)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        (tool, base),
+        ("claude", "zcc" | "zcc.py")
+            | ("antigravity", "zagy" | "zagy.py")
+            | ("opencode", "zoc" | "zoc.py")
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeStrategy<'a> {
     Flag(&'a str),
@@ -320,6 +340,9 @@ pub enum HookIdentityField {
     HermesForegroundSessionId,
     /// `rootConversationId`: a subagent's hooks name the top-level conversation with it.
     RootConversationId,
+    /// Antigravity (`agy`) hook payload's `conversationId` (or `conversation_id`), rejecting
+    /// subagent payloads (`isSubagent: true` or non-empty `parentConversationId`).
+    AntigravityConversationId,
 }
 
 /// Tool names borrowed from a built-in table or from a plugin declaration.
@@ -437,6 +460,7 @@ pub enum SidecarFormat {
     HermesYaml,
     KiroJson,
     KimiToml,
+    AntigravityJson,
 }
 
 /// How a built-in definition reads pane status, independent of the callback it names.
@@ -717,6 +741,21 @@ pub(crate) const KIMI_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
     sidecar("PermissionResult", HookStatus::Running),
     sidecar("Stop", HookStatus::Idle),
     sidecar("StopFailure", HookStatus::Idle),
+];
+
+pub(crate) const ANTIGRAVITY_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("SessionStart", HookStatus::Idle)
+    },
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("PreInvocation", HookStatus::Running)
+    },
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::AntigravityConversationId),
+        ..sidecar("Stop", HookStatus::Idle)
+    },
 ];
 
 const fn session_support(
@@ -2774,6 +2813,7 @@ mod tests {
                 "claude" | "codex" => Some(HookIdentityField::SessionId),
                 "cursor" => Some(HookIdentityField::ConversationIdOrSessionId),
                 "hermes" => Some(HookIdentityField::HermesForegroundSessionId),
+                "antigravity" => Some(HookIdentityField::AntigravityConversationId),
                 _ => None,
             };
             let hook_fields = agent

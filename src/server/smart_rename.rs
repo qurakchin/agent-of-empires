@@ -274,6 +274,17 @@ pub(crate) async fn apply_auto_title(
     new_title: Option<String>,
     force: bool,
 ) -> Result<(), SmartRenameError> {
+    apply_auto_title_inner(state, id, profile, new_title, force, true).await
+}
+
+async fn apply_auto_title_inner(
+    state: &Arc<AppState>,
+    id: &str,
+    profile: &str,
+    new_title: Option<String>,
+    force: bool,
+    record_attempt_on_collision: bool,
+) -> Result<(), SmartRenameError> {
     let namespace = state.profile_namespace.read().await;
     if !state
         .instances
@@ -345,7 +356,9 @@ pub(crate) async fn apply_auto_title(
                             let taken = format!(
                                 "Another session in this folder is already titled \"{title}\""
                             );
-                            apply_title_outcome(instances, &id_owned, None, force);
+                            if record_attempt_on_collision {
+                                apply_title_outcome(instances, &id_owned, None, force);
+                            }
                             return Err(SmartRenameError::Skipped(taken));
                         }
                     }
@@ -431,6 +444,18 @@ pub(crate) async fn try_terminal_smart_rename(
     if let Err(error) = result {
         tracing::warn!(target: "smart_rename", session = %session_id, %error, "terminal title job failed");
     }
+}
+
+pub(crate) async fn apply_live_title_sync(
+    state: &Arc<AppState>,
+    session_id: &str,
+    profile: &str,
+    title: String,
+) -> Result<(), SmartRenameError> {
+    // Live title sync must not mark `smart_rename_attempted` or write to disk on
+    // a title collision; otherwise every poll tick would mutate the session and
+    // permanently disable LLM smart rename.
+    apply_auto_title_inner(state, session_id, profile, Some(title), false, false).await
 }
 
 #[cfg(test)]
