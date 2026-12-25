@@ -5328,4 +5328,69 @@ mod tests {
         drop(conn);
         let _ = reader.join();
     }
+
+    #[test]
+    fn csi_z_and_csi_i_move_cursor_across_tab_stops() {
+        let mut p = vt100::Parser::new(
+            std::num::NonZeroU16::new(30).unwrap(),
+            std::num::NonZeroU16::new(120).unwrap(),
+            0,
+        );
+        p.process(
+            b"\x1b[?2026h\x1b[?7l\r\x1b[K> hello \xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c test\x1b[?7h\x1b[27;22H\x1b[Z\x1b[?2026l",
+        );
+        assert_eq!(p.screen().cursor_position(), (26, 16));
+
+        p.process(b"\x1b[Z");
+        assert_eq!(p.screen().cursor_position(), (26, 8));
+
+        p.process(b"\x1b[I");
+        assert_eq!(p.screen().cursor_position(), (26, 16));
+
+        p.process(b"\x1b[2Z");
+        assert_eq!(p.screen().cursor_position(), (26, 0));
+
+        p.process(b"\x1b[3I");
+        assert_eq!(p.screen().cursor_position(), (26, 24));
+    }
+
+    #[test]
+    fn emoji_graphemes_match_terminal_cell_widths() {
+        let cases: &[(&str, u16)] = &[
+            ("测试abc", 7),
+            ("你好世界", 8),
+            ("X👍X", 4),
+            ("X👍🏽X", 4),
+            ("X🇨🇳X", 4),
+            ("X👨‍👩‍👧X", 4),
+            ("XéX", 3),
+            ("XábX", 4),
+            ("X✋X", 4),
+            ("✋️x", 3),
+        ];
+        for &(sample, want_col) in cases {
+            let mut p = vt100::Parser::new(
+                std::num::NonZeroU16::new(4).unwrap(),
+                std::num::NonZeroU16::new(80).unwrap(),
+                0,
+            );
+            p.process(sample.as_bytes());
+            assert_eq!(
+                p.screen().cursor_position(),
+                (0, want_col),
+                "cursor col mismatch for {sample:?}"
+            );
+        }
+
+        // Full line combining all samples must stay on a single 120-col row.
+        let full = "测试abc / 你好世界 / X👍X / X👍🏽X / X🇨🇳X / X👨‍👩‍👧X / XéX / XábX / X✋X / ✋️x";
+        let mut p = vt100::Parser::new(
+            std::num::NonZeroU16::new(4).unwrap(),
+            std::num::NonZeroU16::new(120).unwrap(),
+            0,
+        );
+        p.process(full.as_bytes());
+        assert_eq!(p.screen().cursor_position(), (0, 72));
+        assert_eq!(p.screen().contents().lines().next(), Some(full));
+    }
 }

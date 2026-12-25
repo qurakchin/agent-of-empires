@@ -261,3 +261,6 @@ test = false
 [[bin]]
 name = "aoe"
 path = "src/main.rs"
+
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
