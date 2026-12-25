@@ -147,6 +147,7 @@ pub const DEFAULT_TARGET_ROOTS: &[&str] = &[
     "sound",
     "telemetry",
     "smart_rename",
+    "title_sync",
     "events",
     "conversation_summary",
     "shutdown",

@@ -172,6 +172,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             delete(api::remove_session_link).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/yolo",
+            patch(api::update_session_yolo).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/diff/files",
             get(api::session_diff_files),
         )

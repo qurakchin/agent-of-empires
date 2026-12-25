@@ -33,10 +33,11 @@ wrap = 3
 [[rules]]
 id = "osc_title_working"
 state = "running"
-priority = 1100
+priority = 975
 region = "osc_title"
 visible = true
 regex = ['^[\x{2800}-\x{28FF}\x{25D0}-\x{25D3}]']
+not = [{ regex = ['^\x{2836}{2}'] }]
 
 # A tool-permission prompt.
 [[rules]]
@@ -239,7 +240,7 @@ id = "osc_title_idle"
 state = "idle"
 priority = 250
 region = "osc_title"
-regex = ['^\x{2733}']
+regex = ['^(?:\x{2733}|\x{2836}{2})']
 
 # A `waiting` write stands until the screen contradicts it.
 [[rules]]

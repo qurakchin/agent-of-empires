@@ -309,6 +309,7 @@
         "split_terminal_min_height": "number",
         "split_terminal_min_width": "number",
         "strict_hotkeys": "boolean",
+        "sync_agent_title": "boolean",
         "tie_workdir_to_name": "boolean",
         "trash_retention_minutes": "number",
         "unread_indicator": "boolean",

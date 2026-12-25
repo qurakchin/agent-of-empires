@@ -3708,6 +3708,18 @@ export async function removeSessionLink(id: string, peer: string): Promise<Sessi
   }
 }
 
+/** Turn a session's YOLO mode (skip permission prompts) on or off. The flag is a launch
+ *  argument, so it applies the next time the session starts. A 403 `elevation_required` pops the
+ *  global passphrase prompt (handled by the fetch interceptor). Resolves null on failure. */
+export async function saveSessionYolo(id: string, yoloMode: boolean): Promise<SessionMutation | null> {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/yolo`, jsonInit("PATCH", { yolo_mode: yoloMode }));
+    return await sessionMutation(res);
+  } catch {
+    return null;
+  }
+}
+
 /** Three-preset helper for the sidebar context menu:
  *  - "off":     set all three overrides to false (silence this session)
  *  - "default": clear all three overrides (inherit server defaults)

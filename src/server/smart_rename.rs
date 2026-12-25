@@ -431,6 +431,15 @@ pub(crate) async fn try_terminal_smart_rename(
     }
 }
 
+pub(crate) async fn apply_live_title_sync(
+    state: &Arc<AppState>,
+    session_id: &str,
+    profile: &str,
+    title: String,
+) -> Result<(), SmartRenameError> {
+    apply_auto_title(state, session_id, profile, Some(title), false).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
