@@ -395,7 +395,7 @@ pub(super) enum TmuxAction {
         count: usize,
     },
     HexBytes(Vec<u8>),
-    /// A multi-line paste routed through `paste-buffer -p`.
+    /// A paste routed through `paste-buffer -p`.
     Paste(String),
     Resize {
         cols: u16,
@@ -3881,7 +3881,7 @@ pub(super) enum TmuxKey {
         count: usize,
     },
     HexBytes(Vec<u8>),
-    /// A multi-line paste delivered through tmux's `paste-buffer -p`, so tmux decides
+    /// A paste delivered through tmux's `paste-buffer -p`, so tmux decides
     /// whether the program gets bracketed-paste markers. Never merged with neighbours.
     Paste(String),
 }

@@ -1,4 +1,4 @@
-//! e2e coverage for multi-line paste in live-send mode.
+//! e2e coverage for single-line and multi-line paste in live-send mode.
 //!
 //! aoe used to hand-roll the xterm bracketed-paste markers (`ESC[200~` /
 //! `ESC[201~`) into a raw `send-keys -H` payload, so every pane received them
@@ -107,6 +107,7 @@ fn test_live_send_paste_into_non_bracketed_pane_has_no_marker_debris() {
     h.send_keys("Enter");
     h.wait_for_timeout("LIVE", Duration::from_secs(10));
 
+    h.send_paste("/tmp/plain.png");
     h.send_paste("SELECT id\nFROM users;");
 
     // Poll rather than sleep a fixed span: a paste crosses the TUI, the
@@ -119,7 +120,10 @@ fn test_live_send_paste_into_non_bracketed_pane_has_no_marker_debris() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let pane = loop {
         let pane = capture(&socket, &session);
-        if pane.contains("SELECT id") && pane.contains("FROM users") {
+        if pane.contains("/tmp/plain.png")
+            && pane.contains("SELECT id")
+            && pane.contains("FROM users")
+        {
             break pane;
         }
         assert!(
@@ -133,4 +137,64 @@ fn test_live_send_paste_into_non_bracketed_pane_has_no_marker_debris() {
         "bracketed-paste markers must not reach a pane that never set \
          DECSET 2004 (this is the `00~` / `01~` bug), got:\n{pane}"
     );
+}
+
+#[test]
+#[parallel]
+fn test_live_send_single_line_paste_preserves_brackets_for_decset_2004_pane() {
+    require_tmux!();
+
+    let mut h = TuiTestHarness::new("live_send_paste_bracketed");
+    write_live_send_config(&h);
+
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        "#!/bin/sh\nstty -echo -icanon min 1 time 0 2>/dev/null\nprintf '\\033[?2004hREADY\\n'\nexec cat -v\n",
+    )
+    .expect("write bracketed cat stub");
+
+    let project = h.project_path();
+    let add = h.run_cli(&["add", project.to_str().unwrap(), "-t", "PastyBracketed"]);
+    assert!(
+        add.status.success(),
+        "aoe add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    h.wait_for("PastyBracketed");
+    h.send_keys("Enter");
+    h.wait_for_timeout("LIVE", Duration::from_secs(10));
+
+    let socket = h.home_path().join("tmux.sock");
+    let session = agent_session_on(&socket);
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let pane = capture(&socket, &session);
+        if pane.contains("READY") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "fake-agent never printed READY after enabling DECSET 2004, last capture:\n{pane}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    h.send_paste("/tmp/shot.png");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let pane = capture(&socket, &session);
+        if pane.contains("^[[200~/tmp/shot.png^[[201~") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "single-line paste did not arrive bracketed in DECSET 2004 pane, last capture:\n{pane}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

@@ -100,57 +100,13 @@ pub(super) fn same_row(a: &Item, b: &Item) -> bool {
 
 /// Decompose pasted text into `TmuxKey`s safe for the live-send worker.
 ///
-/// A single-line paste travels as one `Literal`, skipping the bracketed-paste wrapping,
-/// so a bare shell or an agent that never enabled `\e[?2004h` does not render the markers
-/// as text; tabs still go through as `Named("Tab")`.
-///
-/// A multi-line paste goes to tmux as one `Paste` action, delivered with `load-buffer` +
-/// `paste-buffer -p`, so the agent sees one paste rather than N Enter presses (#1546) and
-/// tmux brackets it only for panes that set DECSET 2004. `\r\n` pairs coalesce so
-/// Windows line endings don't double up, and other control bytes are dropped rather than
-/// risk an embedded escape closing the bracketed-paste sequence.
+/// All non-empty pastes (single-line and multi-line) go to tmux as one `Paste` action,
+/// delivered with `load-buffer` + `paste-buffer -p`, so tmux brackets the payload only for
+/// panes that set DECSET 2004. This preserves paste semantics for single-line file/image
+/// paths and multi-line prompts without leaking markers into raw shells or REPLs.
+/// `\r\n` pairs coalesce so Windows line endings don't double up, and other control bytes
+/// are dropped rather than risk an embedded escape closing the bracketed-paste sequence.
 pub(super) fn split_paste_for_live_send(text: &str) -> Vec<live_send::TmuxKey> {
-    let has_newline = text.contains('\n') || text.contains('\r');
-    if !has_newline {
-        return split_inline_paste(text);
-    }
-    split_bracketed_paste(text)
-}
-
-fn split_inline_paste(text: &str) -> Vec<live_send::TmuxKey> {
-    let mut out = Vec::new();
-    let mut buf = String::new();
-    for ch in text.chars() {
-        let is_control = (ch as u32) < 0x20 || ch == '\x7f';
-        if !is_control {
-            buf.push(ch);
-            continue;
-        }
-        if !buf.is_empty() {
-            out.push(live_send::TmuxKey::Literal(std::mem::take(&mut buf)));
-        }
-        if ch == '\t' {
-            out.push(live_send::TmuxKey::Named("Tab".to_string()));
-        }
-        // BEL, ESC, etc.: dropping is friendlier than mapping
-        // to a named key that could cancel the agent's input.
-    }
-    if !buf.is_empty() {
-        out.push(live_send::TmuxKey::Literal(buf));
-    }
-    out
-}
-
-fn split_bracketed_paste(text: &str) -> Vec<live_send::TmuxKey> {
-    // Hand the payload to tmux as one paste and let `paste-buffer -p` decide about the
-    // markers: emitting them ourselves delivered them to every pane, including raw shells
-    // and REPLs that never set DECSET 2004, which parse `\e[2` as a partial Insert
-    // sequence and self-insert the leftover `00~` / `01~`.
-    //
-    // tmux replaces LF with CR in the buffer by default, so interior newlines land as
-    // before. `\r\n` pairs coalesce here so Windows line endings don't double up, and
-    // other control bytes are dropped rather than risk an escape closing the
-    // bracketed-paste sequence.
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -168,6 +124,9 @@ fn split_bracketed_paste(text: &str) -> Vec<live_send::TmuxKey> {
         }
     }
 
+    if out.is_empty() {
+        return Vec::new();
+    }
     vec![live_send::TmuxKey::Paste(out)]
 }
 
