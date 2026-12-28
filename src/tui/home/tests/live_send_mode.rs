@@ -1002,24 +1002,16 @@ fn recovered_live_send_previews_and_types_into_the_same_pane() {
 mod paste_splitting {
     //! `split_paste_for_live_send` decomposes a pasted string into
     //! tmux operations the live-send worker can actually deliver.
-    //! Single-line pastes stay on the simple `Literal` + `Named("Tab")`
-    //! path so raw shells and bracketed-paste-unaware agents keep
-    //! working. Multi-line pastes are dispatched as one `TmuxKey::Paste`
-    //! payload without escape markers; tmux delegates bracketed-paste
-    //! handling to `paste-buffer -p`, so the agent sees one paste instead
-    //! of one `Enter` per line.
+    //! All non-empty pastes (single-line and multi-line) are dispatched
+    //! as one `TmuxKey::Paste` payload without escape markers; tmux
+    //! delegates bracketed-paste handling to `paste-buffer -p`, so
+    //! DECSET 2004 panes see a real paste while raw shells and REPLs
+    //! receive plain text without marker debris.
 
     use crate::tui::home::input::split_paste_for_live_send;
     use crate::tui::home::live_send::TmuxKey;
 
-    fn lit(s: &str) -> TmuxKey {
-        TmuxKey::Literal(s.to_string())
-    }
-    fn named(name: &str) -> TmuxKey {
-        TmuxKey::Named(name.to_string())
-    }
-
-    /// Expected shape for a multi-line paste: one `Paste` action
+    /// Expected shape for a non-empty paste: one `Paste` action
     /// carrying the payload verbatim. No bracketed-paste markers
     /// appear here on purpose. tmux adds them via `paste-buffer -p`
     /// only for panes that set DECSET 2004, so a raw shell or SQL
@@ -1033,7 +1025,12 @@ mod paste_splitting {
     #[test]
     fn paste_shapes_are_normalized_and_dispatched() {
         let cases = [
-            ("printable", "hello world", vec![lit("hello world")]),
+            ("printable", "hello world", paste("hello world")),
+            (
+                "single-line image path",
+                "/tmp/shot 1.png",
+                paste("/tmp/shot 1.png"),
+            ),
             ("multiline", "first\nsecond", paste("first\nsecond")),
             ("trailing newline", "only line\n", paste("only line\n")),
             ("leading newline", "\nbody", paste("\nbody")),
@@ -1041,19 +1038,13 @@ mod paste_splitting {
             // payload; tmux translates LF to CR while performing the paste.
             ("crlf to lf", "a\r\nb", paste("a\nb")),
             ("bare cr to lf", "a\rb", paste("a\nb")),
-            (
-                "single-line tab",
-                "a\tb",
-                vec![lit("a"), named("Tab"), lit("b")],
-            ),
+            ("single-line tab", "a\tb", paste("a\tb")),
             ("multiline tab", "a\tb\nc", paste("a\tb\nc")),
             // BEL and ESC have no safe mapping and are dropped.
-            (
-                "single-line control bytes",
-                "a\x07b\x1bc",
-                vec![lit("a"), lit("b"), lit("c")],
-            ),
+            ("single-line control bytes", "a\x07b\x1bc", paste("abc")),
             ("multiline control bytes", "a\x07b\x1bc\nd", paste("abc\nd")),
+            ("empty", "", vec![]),
+            ("control bytes only", "\x07\x1b\x7f", vec![]),
             (
                 "drag-select multiline",
                 "alpha beta\nsecond line\nthird",
