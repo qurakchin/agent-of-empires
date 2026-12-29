@@ -428,12 +428,16 @@ async fn plugin_page_click_respects_click_enters_live() {
     );
     assert!(env.view.pending_plugin_page.is_some());
 
+    // Single-clicking again past threshold while `click_enters_live` is false cancels it.
+    let t_cancel = now + std::time::Duration::from_secs(2);
+    assert_eq!(env.view.handle_click_at(t_cancel, 5, 2), None);
+    assert!(env.view.pending_plugin_page.is_none());
+
     // Opt-in (`click_enters_live == true`): single click on non-live Desks activates it.
-    env.view.pending_plugin_page = None;
     env.view.click_enters_live = true;
     env.view.cursor = 0;
     env.view.update_selected();
-    let t1 = now + std::time::Duration::from_secs(2);
+    let t1 = t_cancel + std::time::Duration::from_secs(2);
     assert_eq!(env.view.handle_click_at(t1, 5, 2), None);
     assert_eq!(env.view.plugin_page_at_cursor().unwrap().title, "Desks");
     assert!(env.view.pending_plugin_page.is_some());

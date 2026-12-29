@@ -263,6 +263,7 @@
         "agent_hooks": "boolean",
         "auto_resume_on_restart": "boolean",
         "auto_stop_idle_secs": "number",
+        "click_enters_live": "boolean",
         "confirm_before_quit": "boolean",
         "confirm_delete": "boolean",
         "confirm_start_stopped_sessions": "boolean",

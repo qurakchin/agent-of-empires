@@ -6126,6 +6126,10 @@ mod tests {
         assert_eq!(desc.category, "Interaction");
         assert!(desc.tui_only);
         assert!(matches!(desc.widget, settings_schema::WidgetKind::Toggle));
+        let omitted: SessionConfig = toml::from_str("").unwrap();
+        assert!(!omitted.click_enters_live);
+        let enabled: SessionConfig = toml::from_str("click_enters_live = true").unwrap();
+        assert!(enabled.click_enters_live);
     }
 
     #[test]

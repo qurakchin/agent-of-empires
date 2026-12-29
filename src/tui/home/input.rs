@@ -7030,9 +7030,15 @@ impl HomeView {
                     && *prev_target == target
                     && now.duration_since(*prev_time) <= DOUBLE_CLICK_THRESHOLD
         );
-        self.last_click = Some((now, col, row, target));
-
         if is_double_click {
+            if !self.click_enters_live {
+                // Reset so a triple-click doesn't immediately re-fire activation.
+                self.last_click = None;
+            } else {
+                // Keep the timestamp when click_enters_live is on so a rapid third click
+                // is swallowed as part of the same double-click instead of leaving live mode.
+                self.last_click = Some((now, col, row, target));
+            }
             // The first click already selected the row and toggled a group, so the second
             // only activates a session; re-toggling would undo the first and flicker.
             //
@@ -7075,6 +7081,8 @@ impl HomeView {
             };
         }
 
+        self.last_click = Some((now, col, row, target));
+
         match item {
             Item::Group { path, .. } => {
                 self.toggle_group_collapsed(&path);
@@ -7106,13 +7114,17 @@ impl HomeView {
             }
             Item::Session { id, .. } => {
                 self.system_health_open = false;
+                if !self.click_enters_live {
+                    self.leave_live();
+                    if self.cursor != abs_idx {
+                        self.cursor = abs_idx;
+                        self.update_selected();
+                    }
+                    return None;
+                }
                 if self.cursor != abs_idx {
                     self.cursor = abs_idx;
                     self.update_selected();
-                }
-                if !self.click_enters_live {
-                    self.leave_live();
-                    return None;
                 }
                 // Shelved rows select without preparing a pane.
                 let shelved = self

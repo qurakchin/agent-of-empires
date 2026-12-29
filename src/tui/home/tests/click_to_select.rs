@@ -734,10 +734,41 @@ fn single_click_defaults_to_select_and_leaves_live() {
     assert!(env.view.live_send.is_none());
     assert!(env.view.pending_native_attachment.is_none());
 
-    // Clicking the same row again past DOUBLE_CLICK_THRESHOLD only selects.
+    // Clicking an already-live same row past DOUBLE_CLICK_THRESHOLD leaves live and stays selected.
+    env.view.live_send = Some(live_send_state(&target_id, "target", "aoe_test_target"));
     let t1 = t0 + Duration::from_millis(1500);
     assert_eq!(env.view.handle_click_at(t1, 5, 3), None);
     assert_eq!(env.view.cursor, 2);
+    assert!(env.view.live_send.is_none());
+}
+
+#[test]
+#[serial]
+fn triple_click_does_not_re_activate_session() {
+    use std::time::{Duration, Instant};
+
+    let mut env = create_test_env_with_sessions(3);
+    assert!(!env.view.click_enters_live);
+    setup_inner(&mut env);
+    env.view.cursor = 0;
+    env.view.update_selected();
+    let target_id = match &env.view.flat_items[2] {
+        Item::Session { id, .. } => id.clone(),
+        _ => panic!("flat_items[2] should be a session"),
+    };
+
+    let t0 = Instant::now();
+    assert_eq!(env.view.handle_click_at(t0, 5, 3), None);
+    assert_eq!(
+        env.view
+            .handle_click_at(t0 + Duration::from_millis(100), 5, 3),
+        Some(Action::EnterLiveSend(target_id))
+    );
+    assert_eq!(
+        env.view
+            .handle_click_at(t0 + Duration::from_millis(200), 5, 3),
+        None
+    );
 }
 
 #[test]
