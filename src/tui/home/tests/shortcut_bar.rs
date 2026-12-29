@@ -133,38 +133,71 @@ fn shortcut_bar_tip_waits_for_idle_and_persists_seen_state() {
 
 #[test]
 #[serial]
-fn status_flash_secs_hot_refreshes_and_arms_configured_duration() {
+fn status_flash_level_durations_hot_refresh_and_arm_per_level() {
+    use crate::tui::home::overlays::FlashLevel;
+    use std::time::{Duration, Instant};
+
     let mut env = create_test_env_empty();
+    assert_eq!(env.view.status_flash_durations.info, Duration::from_secs(5));
     assert_eq!(
-        env.view.status_flash_duration,
-        std::time::Duration::from_secs(5)
+        env.view.status_flash_durations.success,
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        env.view.status_flash_durations.warning,
+        Duration::from_secs(8)
+    );
+    assert_eq!(
+        env.view.status_flash_durations.error,
+        Duration::from_secs(10)
     );
 
-    update_config(|config| config.session.status_flash_secs = 12).unwrap();
+    update_config(|config| {
+        config.session.status_flash_info_secs = 4;
+        config.session.status_flash_success_secs = 6;
+        config.session.status_flash_warning_secs = 12;
+        config.session.status_flash_error_secs = 20;
+    })
+    .unwrap();
     env.view.try_refresh_from_config_watcher().unwrap();
+    assert_eq!(env.view.status_flash_durations.info, Duration::from_secs(4));
     assert_eq!(
-        env.view.status_flash_duration,
-        std::time::Duration::from_secs(12)
+        env.view.status_flash_durations.success,
+        Duration::from_secs(6)
+    );
+    assert_eq!(
+        env.view.status_flash_durations.warning,
+        Duration::from_secs(12)
+    );
+    assert_eq!(
+        env.view.status_flash_durations.error,
+        Duration::from_secs(20)
     );
 
-    env.view.flash_status("Saved");
-    assert!(env.view.next_status_flash_deadline().is_none());
-    let before = std::time::Instant::now();
-    env.view.arm_status_flash();
-    let deadline = env
-        .view
-        .next_status_flash_deadline()
-        .expect("deadline armed after arm_status_flash");
-    let remaining = deadline.saturating_duration_since(before);
-    assert!(
-        remaining >= std::time::Duration::from_secs(11)
-            && remaining <= std::time::Duration::from_secs(13),
-        "expected ~12s deadline, got {remaining:?}"
-    );
-    assert!(!env.view.expire_status_flash());
+    for (level, expected_secs) in [
+        (FlashLevel::Info, 4u64),
+        (FlashLevel::Success, 6),
+        (FlashLevel::Warning, 12),
+        (FlashLevel::Error, 20),
+    ] {
+        env.view.flash_status_with_level(level, "Notice");
+        assert!(env.view.next_status_flash_deadline().is_none());
+        let before = Instant::now();
+        env.view.arm_status_flash();
+        let deadline = env
+            .view
+            .next_status_flash_deadline()
+            .expect("deadline armed after arm_status_flash");
+        let remaining = deadline.saturating_duration_since(before);
+        assert!(
+            remaining >= Duration::from_secs(expected_secs - 1)
+                && remaining <= Duration::from_secs(expected_secs + 1),
+            "expected ~{expected_secs}s deadline for {level:?}, got {remaining:?}"
+        );
+        assert!(!env.view.expire_status_flash());
+    }
 
-    env.view.status_flash.as_mut().unwrap().until =
-        Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+    env.view.status_flash.as_mut().unwrap().until = Some(Instant::now() - Duration::from_millis(1));
     assert!(env.view.expire_status_flash());
     assert!(env.view.next_status_flash_deadline().is_none());
     assert!(env.view.status_flash_text().is_none());

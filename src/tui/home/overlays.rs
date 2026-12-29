@@ -14,6 +14,37 @@ pub(in crate::tui) enum FlashLevel {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct StatusFlashDurations {
+    pub info: Duration,
+    pub success: Duration,
+    pub warning: Duration,
+    pub error: Duration,
+}
+
+impl StatusFlashDurations {
+    pub(in crate::tui) fn from_session_config(
+        config: &crate::session::config::SessionConfig,
+    ) -> Self {
+        let secs = |v: u32| Duration::from_secs(u64::from(v.clamp(1, 60)));
+        Self {
+            info: secs(config.status_flash_info_secs),
+            success: secs(config.status_flash_success_secs),
+            warning: secs(config.status_flash_warning_secs),
+            error: secs(config.status_flash_error_secs),
+        }
+    }
+
+    pub(in crate::tui) fn for_level(&self, level: FlashLevel) -> Duration {
+        match level {
+            FlashLevel::Info => self.info,
+            FlashLevel::Success => self.success,
+            FlashLevel::Warning => self.warning,
+            FlashLevel::Error => self.error,
+        }
+    }
+}
+
 /// A status-bar message and the window it is shown for. `until` stays `None`
 /// until a draw can actually show the text: a takeover view (settings, diff)
 /// returns before the status bar renders, so a window armed when the message
@@ -272,7 +303,7 @@ impl HomeView {
 
     /// Show `text` in the status bar for a few seconds. For feedback on an
     /// action the user just took, where an acknowledgement would be noise.
-    /// Uses `FlashLevel::Info` and `self.status_flash_duration`.
+    /// Uses `FlashLevel::Info` and `self.status_flash_durations.info`.
     pub(in crate::tui) fn flash_status(&mut self, text: impl Into<String>) {
         self.flash_status_with_level(FlashLevel::Info, text);
     }
@@ -321,8 +352,8 @@ impl HomeView {
     /// Start the display window of a flash that has not been drawn yet. Called
     /// by the status bar render so the window measures time on screen.
     pub(in crate::tui) fn arm_status_flash(&mut self) {
-        let duration = self.status_flash_duration;
         if let Some(flash) = self.status_flash.as_mut() {
+            let duration = self.status_flash_durations.for_level(flash.level);
             flash.until.get_or_insert_with(|| Instant::now() + duration);
         }
     }

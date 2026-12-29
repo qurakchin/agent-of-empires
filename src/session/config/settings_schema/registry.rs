@@ -183,7 +183,10 @@ mod tests {
                 None,
                 None,
             ),
-            ("session.status_flash_secs", U::Seconds, None, None),
+            ("session.status_flash_info_secs", U::Seconds, None, None),
+            ("session.status_flash_success_secs", U::Seconds, None, None),
+            ("session.status_flash_warning_secs", U::Seconds, None, None),
+            ("session.status_flash_error_secs", U::Seconds, None, None),
             ("web.notify_wait_for_response_secs", U::Seconds, None, None),
             (
                 "acp.replay_events",
