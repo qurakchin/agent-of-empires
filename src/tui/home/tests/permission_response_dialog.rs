@@ -58,12 +58,11 @@ fn a_opens_permission_dialog_only_for_supported_agents() {
             dialog,
             "{tool:?}"
         );
+        assert!(env.view.info_dialog.is_none(), "{tool:?}");
         assert_eq!(
-            env.view.info_dialog.is_some()
-                || env
-                    .view
-                    .status_flash_text()
-                    .is_some_and(|t| t.starts_with("Not Supported")),
+            env.view
+                .status_flash_text()
+                .is_some_and(|t| t.starts_with("Not Supported")),
             info,
             "{tool:?}"
         );

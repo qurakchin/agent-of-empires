@@ -4,6 +4,8 @@ use super::*;
 use std::time::{Duration, Instant};
 
 const FLASH_WINDOW: Duration = Duration::from_secs(3);
+const DEFAULT_GRADED_FLASH_MAX_WIDTH: usize = 120;
+const MAX_GRADED_FLASH_WIDTH: usize = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::tui) enum FlashLevel {
@@ -12,6 +14,17 @@ pub(in crate::tui) enum FlashLevel {
     Success,
     Warning,
     Error,
+}
+
+impl FlashLevel {
+    pub(in crate::tui) fn severity(self) -> u8 {
+        match self {
+            Self::Info => 0,
+            Self::Success => 1,
+            Self::Warning => 2,
+            Self::Error => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,24 +334,60 @@ impl HomeView {
         });
     }
 
-    /// Flash a titled notice in the bottom status bar, collapsing newlines and
-    /// extra whitespace in `message` to a single line.
-    pub(in crate::tui) fn flash_notice(&mut self, level: FlashLevel, title: &str, message: &str) {
+    fn format_notice_text(title: &str, message: &str) -> String {
         let compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = if compact.is_empty() {
+        if compact.is_empty() {
             title.to_string()
         } else {
             format!("{title}: {compact}")
-        };
+        }
+    }
+
+    fn max_status_flash_width(&self) -> usize {
+        if self.last_status_bar_width > 0 {
+            let mut budget = usize::from(self.last_status_bar_width).saturating_sub(2);
+            if let Some(state) = self.live_send.as_ref().filter(|_| self.show_shortcut_bar) {
+                let chip = " \u{25CF} LIVE ";
+                budget = budget.saturating_sub(unicode_width::UnicodeWidthStr::width(chip));
+                let chord = if state.exit_chords.is_empty() {
+                    "?".to_string()
+                } else {
+                    live_send::display_chord_list(&state.exit_chords)
+                };
+                let exit = format!(" {chord} to exit ");
+                budget =
+                    budget.saturating_sub(unicode_width::UnicodeWidthStr::width(exit.as_str()));
+            }
+            budget.min(MAX_GRADED_FLASH_WIDTH)
+        } else {
+            DEFAULT_GRADED_FLASH_MAX_WIDTH
+        }
+    }
+
+    /// True when an unexpired status flash with strictly higher severity than `level` is active.
+    pub(in crate::tui) fn has_active_flash_above(&self, level: FlashLevel) -> bool {
+        self.status_flash.as_ref().is_some_and(|flash| {
+            flash.until.is_none_or(|until| Instant::now() < until)
+                && flash.level.severity() > level.severity()
+        })
+    }
+
+    /// Flash a titled notice in the bottom status bar, collapsing newlines and
+    /// extra whitespace in `message` to a single line.
+    pub(in crate::tui) fn flash_notice(&mut self, level: FlashLevel, title: &str, message: &str) {
+        let text = Self::format_notice_text(title, message);
         self.flash_status_with_level(level, text);
     }
 
-    /// Route short notices (<= 2 lines and <= 180 chars) to the non-blocking
-    /// bottom status bar (L1), and escalate longer or multi-line messages to
-    /// an `InfoDialog` (L0).
+    /// Route short notices (<= 2 lines and fitting within the single-line status bar
+    /// display width) to the non-blocking bottom status bar (L1), and escalate longer
+    /// or multi-line messages to an `InfoDialog` (L0).
     pub(in crate::tui) fn notify_graded(&mut self, level: FlashLevel, title: &str, message: &str) {
-        if message.lines().count() <= 2 && message.chars().count() <= 180 {
-            self.flash_notice(level, title, message);
+        let text = Self::format_notice_text(title, message);
+        if message.lines().count() <= 2
+            && unicode_width::UnicodeWidthStr::width(text.as_str()) <= self.max_status_flash_width()
+        {
+            self.flash_status_with_level(level, text);
         } else {
             self.info_dialog = Some(InfoDialog::sized_to_fit(title, message));
         }

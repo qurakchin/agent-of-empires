@@ -235,12 +235,11 @@ fn live_mode_keys_exit_on_chord_or_drift() {
             assert!(action.is_none(), "{case}");
         }
         assert_eq!(env.view.live_send.is_some(), stays_live, "{case}");
+        assert!(env.view.info_dialog.is_none(), "{case}");
         assert_eq!(
-            env.view.info_dialog.is_some()
-                || env
-                    .view
-                    .status_flash_text()
-                    .is_some_and(|t| t.starts_with("Live mode ended")),
+            env.view
+                .status_flash_text()
+                .is_some_and(|t| t.starts_with("Live mode ended")),
             dialog,
             "{case}"
         );

@@ -1185,11 +1185,15 @@ impl HomeView {
             // user is mid-read on.
             ApprovalResolution::Gone => {
                 self.remove_structured_pending_approval(&result.session_id, &result.nonce);
-                self.flash_notice(
-                    overlays::FlashLevel::Info,
-                    "Already Resolved",
-                    "This approval was already answered elsewhere.",
-                );
+                if self.info_dialog.is_none()
+                    && !self.has_active_flash_above(overlays::FlashLevel::Info)
+                {
+                    self.flash_notice(
+                        overlays::FlashLevel::Info,
+                        "Already Resolved",
+                        "This approval was already answered elsewhere.",
+                    );
+                }
             }
             // Transient failure: leave the card cleared and surface the error. The still
             // pending approval comes back on the next 1 Hz daemon poll, so there is no
@@ -1357,11 +1361,11 @@ impl HomeView {
                 }
                 SessionCommandOutcome::ProjectAttached(receipt) => {
                     if self
-                        .info_dialog
+                        .status_flash
                         .as_ref()
-                        .is_some_and(|dialog| dialog.title() == "Attaching Project")
+                        .is_some_and(|flash| flash.text.starts_with("Attaching Project"))
                     {
-                        self.info_dialog = None;
+                        self.status_flash = None;
                     }
                     let attached = receipt.outcome.attached;
                     self.record_runtime_message(format!(
@@ -1495,18 +1499,13 @@ impl HomeView {
             self.flash_status(purge_flash_text(&purge_notes));
             changed = true;
         }
-        if promote_dialogs && !self.runtime_outcome_messages.is_empty() {
-            let joined = self.runtime_outcome_messages.join("\n");
-            let fits_flash = joined.lines().count() <= 2 && joined.chars().count() <= 180;
-            if fits_flash {
-                self.runtime_outcome_messages.clear();
-                self.flash_notice(overlays::FlashLevel::Warning, "Runtime change", &joined);
-                changed = true;
-            } else if !self.has_non_live_send_overlay() {
-                self.runtime_outcome_messages.clear();
-                self.info_dialog = Some(InfoDialog::sized_to_fit("Runtime change", &joined));
-                changed = true;
-            }
+        if promote_dialogs
+            && !self.runtime_outcome_messages.is_empty()
+            && !self.has_non_live_send_overlay()
+        {
+            let joined = std::mem::take(&mut self.runtime_outcome_messages).join("\n");
+            self.notify_graded(overlays::FlashLevel::Warning, "Runtime change", &joined);
+            changed = true;
         }
         changed
     }

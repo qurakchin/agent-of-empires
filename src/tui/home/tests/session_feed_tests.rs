@@ -175,11 +175,16 @@ fn session_dialogs_follow_their_original_identity_across_snapshots() {
             );
             if !retained {
                 assert!(env.view.pending_permission_response.is_none());
-                assert!(env.view.info_dialog.is_none());
-                assert!(env
-                    .view
-                    .status_flash_text()
-                    .is_some_and(|t| t.starts_with("Session Changed:")));
+                assert_eq!(
+                    env.view.info_dialog.as_ref().map(|d| d.title()),
+                    Some("Session Changed")
+                );
+                assert!(
+                    env.view
+                        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None)
+                        .is_none(),
+                    "a stale dialog submit must not activate the replacement selection",
+                );
             }
         }
     }

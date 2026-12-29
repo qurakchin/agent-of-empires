@@ -4935,6 +4935,7 @@ impl HomeView {
     }
 
     fn render_status_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.last_status_bar_width = area.width;
         // The bar is on screen from here, so a queued flash can start counting.
         self.arm_status_flash();
         // Action feedback takes precedence over a hovered link target.

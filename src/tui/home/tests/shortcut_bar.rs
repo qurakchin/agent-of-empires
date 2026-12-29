@@ -236,18 +236,58 @@ fn notify_graded_routes_short_to_flash_and_long_to_modal() {
     );
 
     env.view.info_dialog = None;
-    let long = "x".repeat(181);
+    let long = "x".repeat(121);
     env.view
         .notify_graded(crate::tui::home::overlays::FlashLevel::Error, "Long", &long);
     assert_eq!(
         env.view.info_dialog.as_ref().map(|d| d.title()),
         Some("Long")
     );
+
+    // Wide CJK characters whose char count is under 120 but display width exceeds 120 escalate.
+    env.view.info_dialog = None;
+    let cjk = "中".repeat(65); // 65 chars, 130 display cols
+    env.view
+        .notify_graded(crate::tui::home::overlays::FlashLevel::Warning, "CJK", &cjk);
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|d| d.title()),
+        Some("CJK")
+    );
+
+    // Narrow rendered status bar escalates a 60-col notice instead of silently truncating it.
+    env.view.info_dialog = None;
+    env.view.status_flash = None;
+    env.view.last_status_bar_width = 40;
+    let medium = "m".repeat(55);
+    env.view.notify_graded(
+        crate::tui::home::overlays::FlashLevel::Info,
+        "Narrow",
+        &medium,
+    );
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|d| d.title()),
+        Some("Narrow")
+    );
+    assert!(env.view.status_flash_text().is_none());
+
+    // Higher-severity active flash protection.
+    use crate::tui::home::overlays::FlashLevel;
+    env.view.info_dialog = None;
+    env.view
+        .flash_status_with_level(FlashLevel::Warning, "warn");
+    assert!(env.view.has_active_flash_above(FlashLevel::Info));
+    assert!(!env.view.has_active_flash_above(FlashLevel::Warning));
+    env.view.flash_status_with_level(FlashLevel::Info, "info");
+    assert!(!env.view.has_active_flash_above(FlashLevel::Info));
+    env.view.flash_status_with_level(FlashLevel::Error, "err");
+    env.view.status_flash.as_mut().unwrap().until =
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+    assert!(!env.view.has_active_flash_above(FlashLevel::Info));
 }
 
 #[test]
 #[serial]
-fn session_changed_and_short_runtime_outcome_route_to_status_flash() {
+fn session_changed_stays_modal_and_runtime_outcome_waits_for_overlay() {
     let mut env = create_test_env_with_sessions(1);
     let session_id = env.view.selected_session.clone().unwrap();
     env.view.unified_delete_dialog = Some(
@@ -265,16 +305,22 @@ fn session_changed_and_short_runtime_outcome_route_to_status_flash() {
     );
     env.view.selected_session = None;
     assert!(env.view.reconcile_delete_confirmation());
-    assert!(env.view.info_dialog.is_none());
-    assert!(env
-        .view
-        .status_flash_text()
-        .is_some_and(|t| t.starts_with("Session Changed:")));
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|d| d.title()),
+        Some("Session Changed")
+    );
+    assert!(env.view.status_flash_text().is_none());
 
-    env.view.status_flash = None;
+    // While a non-live-send overlay is open, short runtime outcomes wait without stomping flash.
     env.view
         .runtime_outcome_messages
         .push("Renamed session warning".to_string());
+    assert!(!env.view.apply_runtime_outcomes(true));
+    assert_eq!(env.view.runtime_outcome_messages.len(), 1);
+    assert!(env.view.status_flash_text().is_none());
+
+    // Closing the dialog allows the short runtime outcome to route to status_flash.
+    env.view.info_dialog = None;
     assert!(env.view.apply_runtime_outcomes(true));
     assert!(env.view.info_dialog.is_none());
     assert_eq!(

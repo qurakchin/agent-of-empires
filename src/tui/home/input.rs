@@ -455,11 +455,10 @@ impl HomeView {
         self.permission_response_dialog = None;
         self.pending_permission_response = None;
         self.session_dialog_target = None;
-        self.flash_notice(
-            overlays::FlashLevel::Warning,
+        self.info_dialog = Some(InfoDialog::new(
             "Session Changed",
             "The session changed or is no longer selected. The pending edit or response was cancelled.",
-        );
+        ));
     }
 
     pub(super) fn new_session_delete_dialog(
@@ -556,11 +555,10 @@ impl HomeView {
             return false;
         }
         self.unified_delete_dialog = None;
-        self.flash_notice(
-            overlays::FlashLevel::Warning,
+        self.info_dialog = Some(InfoDialog::new(
             "Session Changed",
             "The session changed or is no longer selected. The pending deletion was cancelled.",
-        );
+        ));
         true
     }
 
@@ -598,11 +596,10 @@ impl HomeView {
             .is_some_and(|dialog| dialog.action() == "trash_session")
         {
             self.confirm_dialog = None;
-            self.flash_notice(
-                overlays::FlashLevel::Warning,
+            self.info_dialog = Some(InfoDialog::new(
                 "Session Changed",
                 "The session changed. The pending trash operation was cancelled.",
-            );
+            ));
         }
     }
 
@@ -3484,8 +3481,8 @@ impl HomeView {
                                 self.info_dialog = Some(reply_error_dialog(&error));
                             }
                         } else {
-                            self.flash_notice(
-                                overlays::FlashLevel::Warning,
+                            self.notify_graded(
+                                overlays::FlashLevel::Error,
                                 "Response Not Sent",
                                 "The session is no longer available. The response was not sent.",
                             );
@@ -3526,8 +3523,8 @@ impl HomeView {
                                 snapshot,
                             } => {
                                 let Some(instance) = self.get_instance(&session_id) else {
-                                    self.flash_notice(
-                                        overlays::FlashLevel::Warning,
+                                    self.notify_graded(
+                                        overlays::FlashLevel::Error,
                                         "Response Not Sent",
                                         "The session is no longer available. The response was not sent.",
                                     );
@@ -6936,7 +6933,7 @@ impl HomeView {
                         .filter(|reservation| reservation.op == LifecycleOperation::Purge)
                         .and_then(|reservation| std::num::NonZeroU64::new(reservation.generation));
                     let Some(generation) = expected_generation else {
-                        self.flash_notice(
+                        self.notify_graded(
                             overlays::FlashLevel::Warning,
                             "Cannot Forget Purge",
                             "No canonical purge owner is available. Wait for current runtime state and reopen this action.",
@@ -8483,8 +8480,8 @@ impl HomeView {
         // Reply-enabled integrations fail closed instead of falling through to terminal keys.
         if crate::plugin::agent_integration::replies_configured(inst) {
             let Some(snapshot) = crate::plugin::agent_integration::snapshot(inst) else {
-                self.flash_notice(
-                    overlays::FlashLevel::Warning,
+                self.notify_graded(
+                    overlays::FlashLevel::Error,
                     "Integration Unavailable",
                     "The approved provider report is missing, stale, or invalid. No response was sent.",
                 );
@@ -8525,8 +8522,8 @@ impl HomeView {
                 return;
             }
             // An approved integration never falls back to provider-specific key mappings.
-            self.flash_notice(
-                overlays::FlashLevel::Warning,
+            self.notify_graded(
+                overlays::FlashLevel::Error,
                 "Integration Unavailable",
                 "The approved provider report has no active prompt. No response was sent.",
             );
