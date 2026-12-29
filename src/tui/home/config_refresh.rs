@@ -100,6 +100,8 @@ impl HomeView {
         self.split_terminal_min_height = config.session.split_terminal_min_height;
         self.show_diagnostics = config.session.show_diagnostics_pane;
         self.show_shortcut_bar = config.session.show_shortcut_bar;
+        self.status_flash_durations =
+            overlays::StatusFlashDurations::from_session_config(&config.session);
         self.set_link_prefixes(&config.session.preview_link_prefixes);
         self.agent_clipboard_forward =
             config.tmux.clipboard != crate::session::config::TmuxSettingMode::Disabled;

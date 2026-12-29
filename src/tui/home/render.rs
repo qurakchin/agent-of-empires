@@ -4935,6 +4935,7 @@ impl HomeView {
     }
 
     fn render_status_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.last_status_bar_width = area.width;
         // The bar is on screen from here, so a queued flash can start counting.
         self.arm_status_flash();
         // Action feedback takes precedence over a hovered link target.
@@ -4942,8 +4943,23 @@ impl HomeView {
             .then(|| self.hovered_link())
             .flatten()
             .map(|uri| format!("\u{1f517} {uri}"));
-        let transient = self.status_flash_text().map(str::to_string).or(hovered);
+        let flash_text = self.status_flash_text().map(str::to_string);
+        let flash_color = flash_text.as_ref().map(|_| {
+            match self
+                .status_flash
+                .as_ref()
+                .map(|f| f.level)
+                .unwrap_or_default()
+            {
+                super::overlays::FlashLevel::Info => theme.accent,
+                super::overlays::FlashLevel::Success => theme.running,
+                super::overlays::FlashLevel::Warning => theme.waiting,
+                super::overlays::FlashLevel::Error => theme.error,
+            }
+        });
+        let transient = flash_text.or(hovered);
         if let Some(text) = transient {
+            let fg = flash_color.unwrap_or(theme.accent);
             let mut spans = Vec::new();
             let mut budget = area.width as usize;
             let visible_live = self.live_send.as_ref().filter(|_| self.show_shortcut_bar);
@@ -4970,7 +4986,7 @@ impl HomeView {
                 budget = budget.saturating_sub(unicode_width::UnicodeWidthStr::width(exit));
             }
             let text = truncate_to_width(&format!(" {text} "), budget);
-            spans.push(Span::styled(text, Style::default().fg(theme.accent).bold()));
+            spans.push(Span::styled(text, Style::default().fg(fg).bold()));
             if let Some(exit) = exit {
                 spans.push(Span::styled(exit, Style::default().fg(theme.dimmed)));
             }

@@ -113,8 +113,9 @@ async fn trash_relocation_warning_reaches_the_dialog() {
     .is_some());
     env.view.apply_session_feed();
     apply_published(&mut env.view, &state).await;
-    let dialog = env.view.info_dialog.as_ref().expect("runtime dialog");
-    assert!(dialog.message().contains("submodule x is not repointed"));
+    assert!(env.view.info_dialog.is_none());
+    let notice = env.view.status_flash_text().expect("runtime notice");
+    assert!(notice.contains("submodule x is not repointed"), "{notice}");
 }
 
 /// A plain session's no-relocation teardown releases its durable Trash reservation
@@ -751,7 +752,10 @@ async fn empty_trash_confirm_purges_every_trashed_row() {
         }
         view.prompt_empty_trash();
         assert!(view.confirm_dialog.is_none());
-        assert!(view.info_dialog.is_some());
+        assert!(view.info_dialog.is_none());
+        assert!(view
+            .status_flash_text()
+            .is_some_and(|t| t.contains("Trash is empty")));
     }
     // Archived Restore All uses real mutation receipts and leaves active rows untouched.
     let _home = crate::session::test_support::isolate_app_dir();

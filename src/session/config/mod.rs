@@ -2016,6 +2016,74 @@ pub struct SessionConfig {
     )]
     pub show_shortcut_bar: bool,
 
+    /// How long info-level non-blocking status bar notifications remain visible
+    /// before auto-dismissing, in seconds.
+    #[serde(default = "default_status_flash_info_secs")]
+    #[setting(
+        label = "Info notification duration",
+        widget = "number",
+        unit = "seconds",
+        min = 1,
+        max = 60,
+        validate = "range:1:60",
+        category = "Interaction",
+        global_only,
+        tui_only,
+        summary = "How long info notifications stay in the bottom status bar before fading (1-60 seconds)."
+    )]
+    pub status_flash_info_secs: u32,
+
+    /// How long success-level non-blocking status bar notifications remain
+    /// visible before auto-dismissing, in seconds.
+    #[serde(default = "default_status_flash_success_secs")]
+    #[setting(
+        label = "Success notification duration",
+        widget = "number",
+        unit = "seconds",
+        min = 1,
+        max = 60,
+        validate = "range:1:60",
+        category = "Interaction",
+        global_only,
+        tui_only,
+        summary = "How long success notifications stay in the bottom status bar before fading (1-60 seconds)."
+    )]
+    pub status_flash_success_secs: u32,
+
+    /// How long warning-level non-blocking status bar notifications remain
+    /// visible before auto-dismissing, in seconds.
+    #[serde(default = "default_status_flash_warning_secs")]
+    #[setting(
+        label = "Warning notification duration",
+        widget = "number",
+        unit = "seconds",
+        min = 1,
+        max = 60,
+        validate = "range:1:60",
+        category = "Interaction",
+        global_only,
+        tui_only,
+        summary = "How long warning notifications stay in the bottom status bar before fading (1-60 seconds)."
+    )]
+    pub status_flash_warning_secs: u32,
+
+    /// How long error-level non-blocking status bar notifications remain visible
+    /// before auto-dismissing, in seconds.
+    #[serde(default = "default_status_flash_error_secs")]
+    #[setting(
+        label = "Error notification duration",
+        widget = "number",
+        unit = "seconds",
+        min = 1,
+        max = 60,
+        validate = "range:1:60",
+        category = "Interaction",
+        global_only,
+        tui_only,
+        summary = "How long error notifications stay in the bottom status bar before fading (1-60 seconds)."
+    )]
+    pub status_flash_error_secs: u32,
+
     /// Link targets beyond http and https that a click in the preview may open,
     /// as `scheme://authority/` prefixes: `vscode://file/` lets an agent print a
     /// short relative path that opens the file in VS Code. An entry not in that
@@ -2399,10 +2467,30 @@ impl Default for SessionConfig {
             unread_indicator: true,
             show_tips: true,
             show_shortcut_bar: true,
+            status_flash_info_secs: default_status_flash_info_secs(),
+            status_flash_success_secs: default_status_flash_success_secs(),
+            status_flash_warning_secs: default_status_flash_warning_secs(),
+            status_flash_error_secs: default_status_flash_error_secs(),
             preview_link_prefixes: Vec::new(),
             tie_workdir_to_name: true,
         }
     }
+}
+
+fn default_status_flash_info_secs() -> u32 {
+    5
+}
+
+fn default_status_flash_success_secs() -> u32 {
+    5
+}
+
+fn default_status_flash_warning_secs() -> u32 {
+    8
+}
+
+fn default_status_flash_error_secs() -> u32 {
+    10
 }
 
 fn default_narrow_breakpoint() -> u16 {
@@ -6561,5 +6649,35 @@ mod tests {
         assert!(cfg.systemd.survive_daemon_restart);
         assert_eq!(cfg.systemd.memory_max, None);
         assert_eq!(cfg.systemd.tasks_max, 0);
+    }
+
+    #[test]
+    fn status_flash_level_durations_default_and_schema() {
+        let cfg = SessionConfig::default();
+        assert_eq!(cfg.status_flash_info_secs, 5);
+        assert_eq!(cfg.status_flash_success_secs, 5);
+        assert_eq!(cfg.status_flash_warning_secs, 8);
+        assert_eq!(cfg.status_flash_error_secs, 10);
+
+        for key in [
+            "status_flash_info_secs",
+            "status_flash_success_secs",
+            "status_flash_warning_secs",
+            "status_flash_error_secs",
+        ] {
+            let d = settings_schema::descriptor("session", key)
+                .unwrap_or_else(|| panic!("{key} descriptor must exist"));
+            assert_eq!(d.category, "Interaction", "{key} category");
+            assert!(d.tui_only, "{key} should be tui_only");
+            assert!(!d.profile_overridable, "{key} should be global_only");
+            assert_eq!(
+                d.validation,
+                settings_schema::ValidationKind::RangeU64 {
+                    min: 1,
+                    max: Some(60),
+                },
+                "{key} validation"
+            );
+        }
     }
 }

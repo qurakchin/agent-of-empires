@@ -282,7 +282,11 @@ fn a_pages_takeover_shows_on_its_row_and_its_dead_program_ends_live_mode() {
         env.view.handle_key(key(KeyCode::Char('x')), None);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(env.view.info_dialog.is_some());
+    assert!(env.view.info_dialog.is_none());
+    assert!(env
+        .view
+        .status_flash_text()
+        .is_some_and(|t| t.starts_with("Live mode ended")));
 }
 
 #[test]

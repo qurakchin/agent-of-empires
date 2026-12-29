@@ -255,7 +255,12 @@ async fn cityhall_refuses_profile_creation_without_creating_a_directory() {
     assert_eq!(body.name, "cityhall-target");
     view.apply_session_feed();
     assert!(!path.exists());
-    assert!(view.info_dialog.is_some());
+    assert!(
+        view.info_dialog.is_some()
+            || view
+                .status_flash_text()
+                .is_some_and(|t| t.contains("Runtime change"))
+    );
 }
 
 #[tokio::test]
@@ -328,7 +333,12 @@ async fn cityhall_group_policy_rejects_nonstructured_or_cross_profile_but_allows
         } else {
             assert_eq!((payload_bytes("test"), payload_bytes("target")), before);
             assert!(view.group_trees["test"].group_exists("work"));
-            assert!(view.info_dialog.is_some());
+            assert!(
+                view.info_dialog.is_some()
+                    || view
+                        .status_flash_text()
+                        .is_some_and(|t| t.contains("Runtime change"))
+            );
         }
     }
 }

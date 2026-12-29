@@ -4,6 +4,59 @@ use super::*;
 use std::time::{Duration, Instant};
 
 const FLASH_WINDOW: Duration = Duration::from_secs(3);
+const DEFAULT_GRADED_FLASH_MAX_WIDTH: usize = 120;
+const MAX_GRADED_FLASH_WIDTH: usize = 160;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::tui) enum FlashLevel {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl FlashLevel {
+    pub(in crate::tui) fn severity(self) -> u8 {
+        match self {
+            Self::Info => 0,
+            Self::Success => 1,
+            Self::Warning => 2,
+            Self::Error => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct StatusFlashDurations {
+    pub info: Duration,
+    pub success: Duration,
+    pub warning: Duration,
+    pub error: Duration,
+}
+
+impl StatusFlashDurations {
+    pub(in crate::tui) fn from_session_config(
+        config: &crate::session::config::SessionConfig,
+    ) -> Self {
+        let secs = |v: u32| Duration::from_secs(u64::from(v.clamp(1, 60)));
+        Self {
+            info: secs(config.status_flash_info_secs),
+            success: secs(config.status_flash_success_secs),
+            warning: secs(config.status_flash_warning_secs),
+            error: secs(config.status_flash_error_secs),
+        }
+    }
+
+    pub(in crate::tui) fn for_level(&self, level: FlashLevel) -> Duration {
+        match level {
+            FlashLevel::Info => self.info,
+            FlashLevel::Success => self.success,
+            FlashLevel::Warning => self.warning,
+            FlashLevel::Error => self.error,
+        }
+    }
+}
 
 /// A status-bar message and the window it is shown for. `until` stays `None`
 /// until a draw can actually show the text: a takeover view (settings, diff)
@@ -11,6 +64,7 @@ const FLASH_WINDOW: Duration = Duration::from_secs(3);
 /// arrived would run out unseen.
 pub(in crate::tui) struct StatusFlash {
     pub(super) text: String,
+    pub(super) level: FlashLevel,
     pub(super) until: Option<Instant>,
 }
 
@@ -262,22 +316,94 @@ impl HomeView {
 
     /// Show `text` in the status bar for a few seconds. For feedback on an
     /// action the user just took, where an acknowledgement would be noise.
-    /// Matches the Ctrl+C hint's window so the two read as the same kind of
-    /// thing.
+    /// Uses `FlashLevel::Info` and `self.status_flash_durations.info`.
     pub(in crate::tui) fn flash_status(&mut self, text: impl Into<String>) {
+        self.flash_status_with_level(FlashLevel::Info, text);
+    }
+
+    /// Show `text` in the status bar with the given severity level.
+    pub(in crate::tui) fn flash_status_with_level(
+        &mut self,
+        level: FlashLevel,
+        text: impl Into<String>,
+    ) {
         self.status_flash = Some(StatusFlash {
             text: text.into(),
+            level,
             until: None,
         });
+    }
+
+    fn format_notice_text(title: &str, message: &str) -> String {
+        let compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title}: {compact}")
+        }
+    }
+
+    fn max_status_flash_width(&self) -> usize {
+        if self.last_status_bar_width > 0 {
+            let mut budget = usize::from(self.last_status_bar_width).saturating_sub(2);
+            if let Some(state) = self.live_send.as_ref().filter(|_| self.show_shortcut_bar) {
+                let chip = " \u{25CF} LIVE ";
+                budget = budget.saturating_sub(unicode_width::UnicodeWidthStr::width(chip));
+                let chord = if state.exit_chords.is_empty() {
+                    "?".to_string()
+                } else {
+                    live_send::display_chord_list(&state.exit_chords)
+                };
+                let exit = format!(" {chord} to exit ");
+                budget =
+                    budget.saturating_sub(unicode_width::UnicodeWidthStr::width(exit.as_str()));
+            }
+            budget.min(MAX_GRADED_FLASH_WIDTH)
+        } else {
+            DEFAULT_GRADED_FLASH_MAX_WIDTH
+        }
+    }
+
+    /// True when an unexpired status flash with strictly higher severity than `level` is active.
+    pub(in crate::tui) fn has_active_flash_above(&self, level: FlashLevel) -> bool {
+        self.status_flash.as_ref().is_some_and(|flash| {
+            flash.until.is_none_or(|until| Instant::now() < until)
+                && flash.level.severity() > level.severity()
+        })
+    }
+
+    /// Flash a titled notice in the bottom status bar, collapsing newlines and
+    /// extra whitespace in `message` to a single line.
+    pub(in crate::tui) fn flash_notice(&mut self, level: FlashLevel, title: &str, message: &str) {
+        let text = Self::format_notice_text(title, message);
+        self.flash_status_with_level(level, text);
+    }
+
+    /// Route short notices (<= 2 lines and fitting within the single-line status bar
+    /// display width) to the non-blocking bottom status bar (L1), and escalate longer
+    /// or multi-line messages to an `InfoDialog` (L0).
+    pub(in crate::tui) fn notify_graded(&mut self, level: FlashLevel, title: &str, message: &str) {
+        let text = Self::format_notice_text(title, message);
+        if message.lines().count() <= 2
+            && unicode_width::UnicodeWidthStr::width(text.as_str()) <= self.max_status_flash_width()
+        {
+            self.flash_status_with_level(level, text);
+        } else {
+            self.info_dialog = Some(InfoDialog::sized_to_fit(title, message));
+        }
+    }
+
+    /// When the currently drawn status flash expires, if one is armed.
+    pub(in crate::tui) fn next_status_flash_deadline(&self) -> Option<Instant> {
+        self.status_flash.as_ref().and_then(|f| f.until)
     }
 
     /// Start the display window of a flash that has not been drawn yet. Called
     /// by the status bar render so the window measures time on screen.
     pub(in crate::tui) fn arm_status_flash(&mut self) {
         if let Some(flash) = self.status_flash.as_mut() {
-            flash
-                .until
-                .get_or_insert_with(|| Instant::now() + FLASH_WINDOW);
+            let duration = self.status_flash_durations.for_level(flash.level);
+            flash.until.get_or_insert_with(|| Instant::now() + duration);
         }
     }
 

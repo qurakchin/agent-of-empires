@@ -238,6 +238,10 @@ impl HomeView {
             live_send_pending_leader: false,
             hover_cell: None,
             status_flash: None,
+            status_flash_durations: overlays::StatusFlashDurations::from_session_config(
+                &resolved.session,
+            ),
+            last_status_bar_width: 0,
             live_send_ctrl_c_flash_until: None,
             update_bar_drawn: false,
             live_takeover: None,

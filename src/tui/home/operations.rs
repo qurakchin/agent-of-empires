@@ -5,6 +5,7 @@ use crate::tui::dialogs::{
     DeleteOptions, GroupDeleteAction, GroupDeleteOptions, HideTarget, InfoDialog,
 };
 
+use super::overlays;
 use super::{HomeView, PendingArchiveCursor};
 
 /// Membership predicate for a manual group: matches instances whose
@@ -41,7 +42,7 @@ impl HomeView {
 
     fn refuse_project_write(&mut self, reason: &'static str) {
         tracing::info!(target: "tui.home", reason, "Refused a local project registry write");
-        self.info_dialog = Some(InfoDialog::new("Read-only", reason));
+        self.flash_notice(overlays::FlashLevel::Warning, "Read-only", reason);
     }
 
     /// Pin or unpin the project header under the cursor (project view only).
@@ -66,7 +67,6 @@ impl HomeView {
             return;
         }
         use crate::session::{projects, Project, ProjectScope};
-        use crate::tui::dialogs::InfoDialog;
 
         let Some(label) = self.project_group_at_cursor() else {
             return;
@@ -97,10 +97,11 @@ impl HomeView {
             // On success stay quiet: the header's pin icon flips, which is
             // feedback enough. Only surface a dialog when the toggle fails.
             if let Err(e) = self.set_project_pinned_all_scopes(&target, &profile, false) {
-                self.info_dialog = Some(InfoDialog::new(
+                self.notify_graded(
+                    overlays::FlashLevel::Error,
                     "Unpin Failed",
                     &format!("Could not unpin: {}", e),
-                ));
+                );
             }
         } else {
             // Pin the repo backing this header; an unpinned header always has a live
@@ -126,10 +127,11 @@ impl HomeView {
             // On success stay quiet: the header's pin icon appears, which is
             // feedback enough. Only surface a dialog when the toggle fails.
             if let Err(e) = result {
-                self.info_dialog = Some(InfoDialog::new(
+                self.notify_graded(
+                    overlays::FlashLevel::Error,
                     "Pin Failed",
                     &format!("Could not pin: {}", e),
-                ));
+                );
             }
         }
 
@@ -349,10 +351,11 @@ impl HomeView {
             .ok_or_else(|| anyhow::anyhow!("Delete confirmation is no longer available"))?;
         let id = pending.target.session_id.clone();
         if self.restart_in_flight.contains(&id) {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "Restart in progress",
                 "This session is still restarting. Wait for it to finish before deleting.",
-            ));
+            );
             return Ok(());
         }
         let mut body = pending.request.clone();
@@ -719,7 +722,11 @@ impl HomeView {
             ),
         };
         if let Err(e) = queued {
-            self.info_dialog = Some(InfoDialog::new("Hide not changed", &e.to_string()));
+            self.notify_graded(
+                overlays::FlashLevel::Error,
+                "Hide not changed",
+                &e.to_string(),
+            );
         }
     }
 
