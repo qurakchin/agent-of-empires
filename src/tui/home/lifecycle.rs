@@ -237,6 +237,9 @@ impl HomeView {
             live_send_pending_leader: false,
             hover_cell: None,
             status_flash: None,
+            status_flash_duration: std::time::Duration::from_secs(u64::from(
+                resolved.session.status_flash_secs.clamp(1, 60),
+            )),
             live_send_ctrl_c_flash_until: None,
             update_bar_drawn: false,
             live_takeover: None,

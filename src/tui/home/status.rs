@@ -1,5 +1,6 @@
 //! Canonical runtime projection and local system-health sampling.
 
+use super::overlays;
 use super::*;
 use crate::session::Status;
 
@@ -1184,12 +1185,11 @@ impl HomeView {
             // user is mid-read on.
             ApprovalResolution::Gone => {
                 self.remove_structured_pending_approval(&result.session_id, &result.nonce);
-                if self.info_dialog.is_none() {
-                    self.info_dialog = Some(InfoDialog::new(
-                        "Already Resolved",
-                        "This approval was already answered elsewhere.",
-                    ));
-                }
+                self.flash_notice(
+                    overlays::FlashLevel::Info,
+                    "Already Resolved",
+                    "This approval was already answered elsewhere.",
+                );
             }
             // Transient failure: leave the card cleared and surface the error. The still
             // pending approval comes back on the next 1 Hz daemon poll, so there is no
@@ -1273,7 +1273,7 @@ impl HomeView {
         }
     }
 
-    fn apply_runtime_outcomes(&mut self, promote_dialogs: bool) -> bool {
+    pub(super) fn apply_runtime_outcomes(&mut self, promote_dialogs: bool) -> bool {
         use crate::daemon::{NamespaceOutcome, ReorderOutcome};
         use crate::tui::session_feed::{CommandFailure, SessionCommandOutcome};
         let row_outcomes = self.session_feed.drain_session_outcomes();
@@ -1495,16 +1495,18 @@ impl HomeView {
             self.flash_status(purge_flash_text(&purge_notes));
             changed = true;
         }
-        if promote_dialogs
-            && !self.has_non_live_send_overlay()
-            && !self.runtime_outcome_messages.is_empty()
-        {
-            let messages = std::mem::take(&mut self.runtime_outcome_messages);
-            self.info_dialog = Some(InfoDialog::sized_to_fit(
-                "Runtime change",
-                &messages.join("\n"),
-            ));
-            changed = true;
+        if promote_dialogs && !self.runtime_outcome_messages.is_empty() {
+            let joined = self.runtime_outcome_messages.join("\n");
+            let fits_flash = joined.lines().count() <= 2 && joined.chars().count() <= 180;
+            if fits_flash {
+                self.runtime_outcome_messages.clear();
+                self.flash_notice(overlays::FlashLevel::Warning, "Runtime change", &joined);
+                changed = true;
+            } else if !self.has_non_live_send_overlay() {
+                self.runtime_outcome_messages.clear();
+                self.info_dialog = Some(InfoDialog::sized_to_fit("Runtime change", &joined));
+                changed = true;
+            }
         }
         changed
     }

@@ -164,8 +164,11 @@ async fn delete_selected_refused_during_restart() {
         env.view.instance_at(0).status,
         crate::session::Status::Deleting
     );
+    assert!(env.view.info_dialog.is_none());
     assert!(
-        env.view.info_dialog.is_some(),
+        env.view
+            .status_flash_text()
+            .is_some_and(|t| t.contains("Restart in progress")),
         "the refused row delete must be surfaced"
     );
     assert_eq!(payload_bytes("test"), before);

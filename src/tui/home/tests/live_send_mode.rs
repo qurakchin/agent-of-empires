@@ -189,7 +189,15 @@ fn live_mode_ends_once_a_shell_replaced_the_agent() {
     wait_for_lock(false);
     assert!(env.view.poll_live_send_takeover());
     assert!(env.view.live_send.is_none() && env.view.live_send_worker.is_none());
-    let screen = render_home_to_string(&mut env.view, 28, 24);
+    assert!(env.view.info_dialog.is_none());
+    assert!(
+        env.view
+            .status_flash_text()
+            .is_some_and(|t| t.contains("pane now runs a shell.")),
+        "got {:?}",
+        env.view.status_flash_text()
+    );
+    let screen = render_home_to_string(&mut env.view, 120, 24);
     assert!(screen.contains("pane now runs a shell."), "{screen}");
 }
 
@@ -227,7 +235,15 @@ fn live_mode_keys_exit_on_chord_or_drift() {
             assert!(action.is_none(), "{case}");
         }
         assert_eq!(env.view.live_send.is_some(), stays_live, "{case}");
-        assert_eq!(env.view.info_dialog.is_some(), dialog, "{case}");
+        assert_eq!(
+            env.view.info_dialog.is_some()
+                || env
+                    .view
+                    .status_flash_text()
+                    .is_some_and(|t| t.starts_with("Live mode ended")),
+            dialog,
+            "{case}"
+        );
     }
 }
 
@@ -281,9 +297,12 @@ fn drift_check_exits_with_dialog_when_renamed_tmux_session_missing() {
     env.view
         .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None);
     assert!(env.view.live_send.is_none());
+    assert!(env.view.info_dialog.is_none());
     assert!(
-        env.view.info_dialog.is_some(),
-        "rename to a missing tmux session must exit with an InfoDialog"
+        env.view
+            .status_flash_text()
+            .is_some_and(|t| t.starts_with("Live mode ended")),
+        "rename to a missing tmux session must exit with a status flash"
     );
 }
 

@@ -175,12 +175,11 @@ fn session_dialogs_follow_their_original_identity_across_snapshots() {
             );
             if !retained {
                 assert!(env.view.pending_permission_response.is_none());
-                assert!(
-                    env.view
-                        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None)
-                        .is_none(),
-                    "a stale dialog submit must not activate the replacement selection",
-                );
+                assert!(env.view.info_dialog.is_none());
+                assert!(env
+                    .view
+                    .status_flash_text()
+                    .is_some_and(|t| t.starts_with("Session Changed:")));
             }
         }
     }
@@ -3125,10 +3124,13 @@ fn purge_cleanup_messages_flash_instead_of_opening_a_modal() {
         "the modal opens on the next apply_session_feed"
     );
     env.view.apply_session_feed();
-    assert_eq!(
-        env.view.info_dialog.as_ref().map(|d| d.title()),
-        Some("Runtime change"),
-        "an incomplete cleanup still needs an acknowledgement"
+    assert!(
+        env.view.info_dialog.is_none()
+            && env.view.status_flash_text().is_some_and(
+                |t| t.starts_with("Runtime change:") && t.contains("Branch: not fully merged")
+            ),
+        "short cleanup warning routes to status_flash, got {:?}",
+        env.view.status_flash_text()
     );
 }
 

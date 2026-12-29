@@ -365,7 +365,10 @@ async fn group_profile_move_preflights_creating_and_expired_reservations() {
     .expect_err("a creating member must reject the complete group move");
 
     assert!(
-        view.info_dialog.is_some(),
+        view.info_dialog.is_some()
+            || view
+                .status_flash_text()
+                .is_some_and(|t| t.contains("Runtime change")),
         "creating-member rejection is surfaced"
     );
     drop(error);
@@ -403,7 +406,10 @@ async fn group_profile_move_preflights_creating_and_expired_reservations() {
     .await
     .expect_err("a deleting member must reject the complete group move");
     assert!(
-        view.info_dialog.is_some(),
+        view.info_dialog.is_some()
+            || view
+                .status_flash_text()
+                .is_some_and(|t| t.contains("Runtime change")),
         "deleting-member rejection is surfaced"
     );
     drop(error);

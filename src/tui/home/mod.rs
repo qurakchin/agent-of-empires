@@ -525,6 +525,7 @@ pub struct HomeView {
     pub(super) live_send_pending_leader: bool,
     pub(super) hover_cell: Option<(u16, u16)>,
     pub(super) status_flash: Option<overlays::StatusFlash>,
+    pub(super) status_flash_duration: std::time::Duration,
     pub(super) live_send_ctrl_c_flash_until: Option<std::time::Instant>,
     /// Whether the last frame drew the update bar; a takeover view hides it.
     pub(super) update_bar_drawn: bool,

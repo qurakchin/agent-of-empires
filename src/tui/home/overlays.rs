@@ -5,12 +5,22 @@ use std::time::{Duration, Instant};
 
 const FLASH_WINDOW: Duration = Duration::from_secs(3);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::tui) enum FlashLevel {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
 /// A status-bar message and the window it is shown for. `until` stays `None`
 /// until a draw can actually show the text: a takeover view (settings, diff)
 /// returns before the status bar renders, so a window armed when the message
 /// arrived would run out unseen.
 pub(in crate::tui) struct StatusFlash {
     pub(super) text: String,
+    pub(super) level: FlashLevel,
     pub(super) until: Option<Instant>,
 }
 
@@ -262,22 +272,58 @@ impl HomeView {
 
     /// Show `text` in the status bar for a few seconds. For feedback on an
     /// action the user just took, where an acknowledgement would be noise.
-    /// Matches the Ctrl+C hint's window so the two read as the same kind of
-    /// thing.
+    /// Uses `FlashLevel::Info` and `self.status_flash_duration`.
     pub(in crate::tui) fn flash_status(&mut self, text: impl Into<String>) {
+        self.flash_status_with_level(FlashLevel::Info, text);
+    }
+
+    /// Show `text` in the status bar with the given severity level.
+    pub(in crate::tui) fn flash_status_with_level(
+        &mut self,
+        level: FlashLevel,
+        text: impl Into<String>,
+    ) {
         self.status_flash = Some(StatusFlash {
             text: text.into(),
+            level,
             until: None,
         });
+    }
+
+    /// Flash a titled notice in the bottom status bar, collapsing newlines and
+    /// extra whitespace in `message` to a single line.
+    pub(in crate::tui) fn flash_notice(&mut self, level: FlashLevel, title: &str, message: &str) {
+        let compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = if compact.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title}: {compact}")
+        };
+        self.flash_status_with_level(level, text);
+    }
+
+    /// Route short notices (<= 2 lines and <= 180 chars) to the non-blocking
+    /// bottom status bar (L1), and escalate longer or multi-line messages to
+    /// an `InfoDialog` (L0).
+    pub(in crate::tui) fn notify_graded(&mut self, level: FlashLevel, title: &str, message: &str) {
+        if message.lines().count() <= 2 && message.chars().count() <= 180 {
+            self.flash_notice(level, title, message);
+        } else {
+            self.info_dialog = Some(InfoDialog::sized_to_fit(title, message));
+        }
+    }
+
+    /// When the currently drawn status flash expires, if one is armed.
+    pub(in crate::tui) fn next_status_flash_deadline(&self) -> Option<Instant> {
+        self.status_flash.as_ref().and_then(|f| f.until)
     }
 
     /// Start the display window of a flash that has not been drawn yet. Called
     /// by the status bar render so the window measures time on screen.
     pub(in crate::tui) fn arm_status_flash(&mut self) {
+        let duration = self.status_flash_duration;
         if let Some(flash) = self.status_flash.as_mut() {
-            flash
-                .until
-                .get_or_insert_with(|| Instant::now() + FLASH_WINDOW);
+            flash.until.get_or_insert_with(|| Instant::now() + duration);
         }
     }
 
