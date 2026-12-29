@@ -400,6 +400,10 @@ pub struct HomeView {
     /// Confirm before an implicit click / Enter / Tab starts a Session whose
     /// last stop recorded a cause.
     pub(super) confirm_start_stopped_sessions: bool,
+    /// When `true`, single-clicking a sidebar session or plugin-page row
+    /// enters live-send mode immediately; when `false` (default), it only
+    /// selects the row and leaves live mode.
+    pub(super) click_enters_live: bool,
     /// Forward captured OSC 52 writes unless `[tmux] clipboard` is disabled.
     /// Tmux's own clipboard options cannot govern this in-process path.
     pub(super) agent_clipboard_forward: bool,

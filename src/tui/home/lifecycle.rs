@@ -125,6 +125,7 @@ impl HomeView {
             show_activity_age: resolved.session.show_activity_age,
             show_structured_badge: resolved.session.show_structured_badge,
             confirm_start_stopped_sessions: resolved.session.confirm_start_stopped_sessions,
+            click_enters_live: resolved.session.click_enters_live,
             hide_snoozed_with_stopped: resolved.session.hide_snoozed_with_stopped,
             sidebar_position: resolved.session.sidebar_position,
             narrow_layout: resolved.session.narrow_layout,

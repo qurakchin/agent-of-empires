@@ -1835,6 +1835,20 @@ pub struct SessionConfig {
     )]
     pub confirm_start_stopped_sessions: bool,
 
+    /// When `true`, single-clicking a session or plugin-page row in the TUI
+    /// left sidebar immediately enters live-send mode. When `false` (default),
+    /// single-clicking only selects the row and leaves live mode; double-click,
+    /// click the right preview pane, or press Enter/Tab to enter live mode.
+    #[serde(default)]
+    #[setting(
+        label = "Single-click enters live mode",
+        widget = "toggle",
+        category = "Interaction",
+        tui_only,
+        summary = "When off, clicking a left-sidebar row only selects it; double-click, click the right preview pane, or press Enter/Tab to enter live mode."
+    )]
+    pub click_enters_live: bool,
+
     /// Hold an OS assertion preventing user-idle system sleep while any
     /// session is active. Released once every session has been idle past
     /// `prevent_sleep_idle_grace_minutes`. Global toggle, daemon only: the
@@ -2401,6 +2415,7 @@ impl Default for SessionConfig {
             auto_stop_idle_secs: default_auto_stop_idle_secs(),
             unused_sessions: UnusedSessions::default(),
             confirm_start_stopped_sessions: true,
+            click_enters_live: false,
             prevent_sleep_when_active: false,
             prevent_sleep_idle_grace_minutes: default_prevent_sleep_idle_grace_minutes(),
             row_tag: RowTagMode::default(),
@@ -6309,6 +6324,20 @@ mod tests {
     #[test]
     fn confirm_start_stopped_sessions_defaults_on() {
         assert!(SessionConfig::default().confirm_start_stopped_sessions);
+    }
+
+    #[test]
+    fn click_enters_live_defaults_off() {
+        assert!(!SessionConfig::default().click_enters_live);
+        let desc = settings_schema::descriptor("session", "click_enters_live")
+            .expect("click_enters_live descriptor must exist");
+        assert_eq!(desc.category, "Interaction");
+        assert!(desc.tui_only);
+        assert!(matches!(desc.widget, settings_schema::WidgetKind::Toggle));
+        let omitted: SessionConfig = toml::from_str("").unwrap();
+        assert!(!omitted.click_enters_live);
+        let enabled: SessionConfig = toml::from_str("click_enters_live = true").unwrap();
+        assert!(enabled.click_enters_live);
     }
 
     #[test]
