@@ -124,6 +124,7 @@ fn a_page_takes_keys_only_while_its_row_is_selected() {
     assert!(env.view.take_plugin_page().is_none());
 
     env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    env.view.click_enters_live = true;
     for leave in ["selection", "click on its row", "plugin"] {
         open_desks(&mut env, &pane);
         assert!(matches!(
@@ -402,4 +403,61 @@ fn a_double_click_is_two_clicks_on_the_same_page() {
     assert!(env.view.plugin_manager_dialog.is_none());
     env.view.handle_click(5, 1);
     assert!(env.view.plugin_manager_dialog.is_some());
+}
+
+#[tokio::test]
+#[serial]
+async fn plugin_page_click_respects_click_enters_live() {
+    let mut env = env_with_rows();
+    let client = crate::daemon::DaemonClient::new("http://127.0.0.1:1", None).unwrap();
+    env.view.session_feed.connect_for_test(client);
+    let session = env.view.selected_session.clone().unwrap();
+    env.view.refresh_projection_presentation();
+    env.view.list_inner_area = Rect::new(1, 1, 28, 10);
+    let now = std::time::Instant::now();
+
+    // Default (`click_enters_live == false`): single click on approved Desks selects & leaves live.
+    assert!(!env.view.click_enters_live);
+    env.view.live_send = Some(live_send_state(&session, "live", "aoe_test_plugin_off"));
+    assert_eq!(env.view.handle_click_at(now, 5, 2), None);
+    assert_eq!(env.view.plugin_page_at_cursor().unwrap().title, "Desks");
+    assert!(env.view.live_send.is_none());
+    assert!(env.view.pending_plugin_page.is_none());
+
+    // Double-click within threshold activates Desks in live mode.
+    assert_eq!(
+        env.view
+            .handle_click_at(now + std::time::Duration::from_millis(100), 5, 2),
+        None
+    );
+    assert!(env.view.pending_plugin_page.is_some());
+
+    // Single-clicking again past threshold while `click_enters_live` is false cancels it.
+    let t_cancel = now + std::time::Duration::from_secs(2);
+    assert_eq!(env.view.handle_click_at(t_cancel, 5, 2), None);
+    assert!(env.view.pending_plugin_page.is_none());
+
+    // Opt-in (`click_enters_live == true`): single click on non-live Desks activates it.
+    env.view.click_enters_live = true;
+    env.view.cursor = 0;
+    env.view.update_selected();
+    let t1 = t_cancel + std::time::Duration::from_secs(2);
+    assert_eq!(env.view.handle_click_at(t1, 5, 2), None);
+    assert_eq!(env.view.plugin_page_at_cursor().unwrap().title, "Desks");
+    assert!(env.view.pending_plugin_page.is_some());
+
+    // Clicking an already-live plugin page leaves live without re-activating.
+    require_tmux!();
+    let pane = running_program();
+    open_desks(&mut env, &pane);
+    assert!(matches!(
+        env.view.take_plugin_page(),
+        Some(PageOpened::Redraw)
+    ));
+    assert!(env.view.live_send.is_some());
+    assert!(env.view.pending_plugin_page.is_none());
+    let t2 = t1 + std::time::Duration::from_secs(2);
+    assert_eq!(env.view.handle_click_at(t2, 5, 2), None);
+    assert!(env.view.live_send.is_none());
+    assert!(env.view.pending_plugin_page.is_none());
 }
