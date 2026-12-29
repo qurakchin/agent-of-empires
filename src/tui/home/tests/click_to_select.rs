@@ -13,10 +13,11 @@ fn setup_inner(env: &mut TestEnv) {
 #[test]
 #[serial]
 fn click_selects_session_at_clicked_row() {
-    // A single click selects the row and requests live mode. Re-clicking the selected row
-    // past the double-click threshold is a fresh single click: it re-requests live mode and
-    // never attaches.
+    // With `click_enters_live` on, a single click selects the row and requests live mode.
+    // Re-clicking the selected row past the double-click threshold is a fresh single click:
+    // it re-requests live mode and never attaches.
     let mut env = create_test_env_with_sessions(3);
+    env.view.click_enters_live = true;
     setup_inner(&mut env);
     env.view.cursor = 0;
     env.view.update_selected();
@@ -259,6 +260,7 @@ fn a_click_on_the_live_row_leaves_unless_it_ends_a_double_click() {
     use std::time::{Duration, Instant};
     for structured in [false, true] {
         let mut env = create_test_env_with_sessions(3);
+        env.view.click_enters_live = true;
         setup_inner(&mut env);
         env.view.cursor = 2;
         env.view.update_selected();
@@ -360,6 +362,7 @@ fn a_press_leaves_live_mode_only_away_from_the_preview() {
 fn a_second_click_joins_the_live_entry_still_being_prepared() {
     use crate::tui::home::live_send::LiveSendTarget;
     let mut env = create_test_env_with_sessions(1);
+    env.view.click_enters_live = true;
     setup_inner(&mut env);
     let _driver = env.view.session_feed.engagement_native_driver_for_test();
     let id = env.view.selected_session.clone().unwrap();
@@ -448,6 +451,7 @@ fn two_clicks_on_different_rows_do_not_activate() {
     use std::time::{Duration, Instant};
 
     let mut env = create_test_env_with_sessions(3);
+    env.view.click_enters_live = true;
     setup_inner(&mut env);
     env.view.cursor = 0;
     env.view.update_selected();
@@ -484,6 +488,7 @@ fn double_click_activates_clicked_row_even_if_cursor_moved_between_clicks() {
     use std::time::{Duration, Instant};
 
     let mut env = create_test_env_with_sessions(3);
+    env.view.click_enters_live = true;
     setup_inner(&mut env);
     env.view.cursor = 0;
     env.view.update_selected();
@@ -530,6 +535,7 @@ fn click_on_other_session_while_live_switches_target() {
     use crate::tui::home::live_send::LiveSendState;
 
     let mut env = create_test_env_with_sessions(3);
+    env.view.click_enters_live = true;
     setup_inner(&mut env);
     env.view.cursor = 0;
     env.view.update_selected();
@@ -688,4 +694,129 @@ async fn click_on_group_row_toggles_collapsed() {
         })
         .expect("group row should still be present after toggle");
     assert_ne!(was_collapsed, now_collapsed, "group collapsed state flips");
+}
+
+#[test]
+#[serial]
+fn single_click_defaults_to_select_and_leaves_live() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    use std::time::{Duration, Instant};
+
+    let mut env = create_test_env_with_sessions(3);
+    assert!(
+        !env.view.click_enters_live,
+        "click_enters_live must default to false"
+    );
+    setup_inner(&mut env);
+    let _driver = env.view.session_feed.engagement_native_driver_for_test();
+    env.view.cursor = 0;
+    env.view.update_selected();
+    let prev_id = env.view.selected_session.clone().unwrap();
+    let target_id = match &env.view.flat_items[2] {
+        Item::Session { id, .. } => id.clone(),
+        _ => panic!("flat_items[2] should be a session"),
+    };
+
+    // Active live-send and pending native attachment must both be cleared.
+    env.view.live_send = Some(live_send_state(&prev_id, "prev", "aoe_test_prev"));
+    env.view
+        .prepare_live_send_target(&prev_id, LiveSendTarget::Agent, None)
+        .unwrap();
+    assert!(env.view.pending_native_attachment.is_some());
+
+    let t0 = Instant::now();
+    assert_eq!(env.view.handle_click_at(t0, 5, 3), None);
+    assert_eq!(env.view.cursor, 2);
+    assert_eq!(
+        env.view.selected_session.as_deref(),
+        Some(target_id.as_str())
+    );
+    assert!(env.view.live_send.is_none());
+    assert!(env.view.pending_native_attachment.is_none());
+
+    // Clicking the same row again past DOUBLE_CLICK_THRESHOLD only selects.
+    let t1 = t0 + Duration::from_millis(1500);
+    assert_eq!(env.view.handle_click_at(t1, 5, 3), None);
+    assert_eq!(env.view.cursor, 2);
+}
+
+#[test]
+#[serial]
+fn double_click_activates_session_when_click_enters_live_is_off() {
+    use std::time::{Duration, Instant};
+
+    for structured in [false, true] {
+        let mut env = create_test_env_with_sessions(3);
+        assert!(!env.view.click_enters_live);
+        setup_inner(&mut env);
+        env.view.cursor = 0;
+        env.view.update_selected();
+        let clicked_id = match &env.view.flat_items[2] {
+            Item::Session { id, .. } => id.clone(),
+            _ => panic!("flat_items[2] should be a session"),
+        };
+        if structured {
+            env.view.mutate_instance(&clicked_id, |inst| {
+                inst.view = crate::session::View::Structured
+            });
+        }
+
+        let t0 = Instant::now();
+        assert_eq!(env.view.handle_click_at(t0, 5, 3), None);
+        assert_eq!(env.view.cursor, 2);
+
+        // Simulate cursor drifting between clicks.
+        env.view.cursor = 0;
+        env.view.update_selected();
+
+        let t1 = t0 + Duration::from_millis(150);
+        let expected = if structured {
+            Some(Action::OpenStructuredView(clicked_id))
+        } else {
+            Some(Action::EnterLiveSend(clicked_id))
+        };
+        assert_eq!(
+            env.view.handle_click_at(t1, 5, 3),
+            expected,
+            "structured={structured}"
+        );
+        assert_eq!(env.view.cursor, 2);
+    }
+}
+
+#[test]
+#[serial]
+fn two_clicks_on_different_rows_only_select_when_click_enters_live_is_off() {
+    use std::time::{Duration, Instant};
+
+    let mut env = create_test_env_with_sessions(3);
+    assert!(!env.view.click_enters_live);
+    setup_inner(&mut env);
+    env.view.cursor = 0;
+    env.view.update_selected();
+
+    let t0 = Instant::now();
+    assert_eq!(env.view.handle_click_at(t0, 5, 2), None);
+    assert_eq!(env.view.cursor, 1);
+
+    let t1 = t0 + Duration::from_millis(100);
+    assert_eq!(env.view.handle_click_at(t1, 5, 3), None);
+    assert_eq!(env.view.cursor, 2);
+}
+
+#[test]
+#[serial]
+fn config_refresh_updates_click_enters_live() {
+    let mut env = create_test_env_with_sessions(1);
+    assert!(!env.view.click_enters_live);
+
+    crate::session::config::update_config(|config| config.session.click_enters_live = true)
+        .unwrap();
+    env.view.try_refresh_from_config_watcher().unwrap();
+    assert!(env.view.click_enters_live);
+
+    crate::session::config::update_config(|config| config.session.click_enters_live = false)
+        .unwrap();
+    env.view.try_refresh_from_config_watcher().unwrap();
+    assert!(!env.view.click_enters_live);
 }

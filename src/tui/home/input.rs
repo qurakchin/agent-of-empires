@@ -6990,11 +6990,13 @@ impl HomeView {
         }
     }
 
-    /// Route a left-click inside the session list. A single click on a session row selects it
-    /// and enters live mode there, or leaves live mode when that row is already live. A second
-    /// click within `DOUBLE_CLICK_THRESHOLD` activates the row as `Enter` would, so a
-    /// double-click ends in live mode either way. A single click on a group row toggles its
-    /// collapse and leaves live mode.
+    /// Route a left-click inside the session list. When `click_enters_live` is `false` (default),
+    /// a single click selects the row and leaves live mode, and a double-click within
+    /// `DOUBLE_CLICK_THRESHOLD` activates it as `Enter` would. When `click_enters_live` is `true`,
+    /// a single click on a session or approved plugin-page row selects it and enters live mode
+    /// there, or leaves live mode when that row is already live, and a second click within
+    /// `DOUBLE_CLICK_THRESHOLD` activates a session row as `Enter` would. A single click on a
+    /// group row toggles its collapse and leaves live mode.
     ///
     /// Returns the action to dispatch, or `None`. The caller redraws unconditionally so the
     /// moved cursor paints before the action runs. Gated by `has_dialog()` through
@@ -7054,12 +7056,19 @@ impl HomeView {
                     self.focus_suggestions_pane();
                     None
                 }
-                // The first click opened the view; only a missing approval is left to open.
+                // When `click_enters_live` is on, the first click opened an approved view;
+                // otherwise double-click opens it. A missing approval opens on double-click either way.
                 Item::PluginPage { page, .. } => {
                     if page.state == TerminalPageState::NeedsApproval {
                         self.cursor = abs_idx;
                         self.update_selected();
                         self.open_plugin_manager_at_cursor();
+                    } else if !self.click_enters_live {
+                        if self.cursor != abs_idx {
+                            self.cursor = abs_idx;
+                            self.update_selected();
+                        }
+                        self.activate_plugin_page(PageIntent::Live);
                     }
                     None
                 }
@@ -7079,6 +7088,12 @@ impl HomeView {
                 None
             }
             Item::PluginPage { page, .. } => {
+                if !self.click_enters_live {
+                    self.leave_live();
+                    self.cursor = abs_idx;
+                    self.update_selected();
+                    return None;
+                }
                 // A click on the live row leaves live mode.
                 let was_live = self.live_page() == Some(&PageKey::of(&page));
                 self.exit_live_send_if_active();
@@ -7094,6 +7109,10 @@ impl HomeView {
                 if self.cursor != abs_idx {
                     self.cursor = abs_idx;
                     self.update_selected();
+                }
+                if !self.click_enters_live {
+                    self.leave_live();
+                    return None;
                 }
                 // Shelved rows select without preparing a pane.
                 let shelved = self
