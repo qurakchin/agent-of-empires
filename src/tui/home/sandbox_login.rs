@@ -2,6 +2,7 @@
 
 use std::sync::mpsc::TryRecvError;
 
+use super::overlays;
 use super::*;
 use crate::session::config::container_config::{
     default_login_tool, login_required_for, login_target,
@@ -170,10 +171,11 @@ impl HomeView {
         match event {
             LoginEvent::LoggedIn => {
                 self.close_sandbox_login();
-                self.info_dialog = Some(InfoDialog::new(
+                self.flash_notice(
+                    overlays::FlashLevel::Success,
                     "Logged in",
                     "Sandboxes use the new login from their next start.",
-                ));
+                );
             }
             event => {
                 let Some(dialog) = &mut self.sandbox_login_dialog else {

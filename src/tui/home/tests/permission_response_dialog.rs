@@ -60,7 +60,14 @@ fn a_opens_permission_dialog_only_for_supported_agents() {
             dialog,
             "{tool:?}"
         );
-        assert_eq!(env.view.info_dialog.is_some(), info, "{tool:?}");
+        assert!(env.view.info_dialog.is_none(), "{tool:?}");
+        assert_eq!(
+            env.view
+                .status_flash_text()
+                .is_some_and(|t| t.starts_with("Not Supported")),
+            info,
+            "{tool:?}"
+        );
     }
 }
 
@@ -265,8 +272,11 @@ fn choice_list_approval_is_routed_to_the_structured_view() {
         env.view.pending_permission_response.is_none(),
         "no answer may be captured for a choice list outside the labels"
     );
+    assert!(env.view.info_dialog.is_none());
     assert!(
-        env.view.info_dialog.is_some(),
+        env.view
+            .status_flash_text()
+            .is_some_and(|t| t.starts_with("Answer in the Structured View")),
         "the user must be directed to the structured view"
     );
 }
@@ -334,8 +344,11 @@ fn gone_structured_approval_clears_and_informs() {
         !env.view.structured_pending_approvals.contains_key(&id),
         "an already-resolved approval must be cleared"
     );
+    assert!(env.view.info_dialog.is_none());
     assert!(
-        env.view.info_dialog.is_some(),
+        env.view
+            .status_flash_text()
+            .is_some_and(|t| t.starts_with("Already Resolved")),
         "the user must be told the approval was already answered elsewhere"
     );
 }
@@ -461,11 +474,11 @@ fn removed_integration_session_reports_response_not_sent() {
         assert!(env.view.get_instance(&id).is_none());
         let _ = env.view.handle_key(key(submit_key), None);
 
-        let info = env.view.info_dialog.as_ref().expect("response warning");
-        assert_eq!(info.title(), "Response Not Sent");
+        assert!(env.view.info_dialog.is_none());
+        let notice = env.view.status_flash_text().expect("response warning");
         assert_eq!(
-            info.message(),
-            "The session is no longer available. The response was not sent."
+            notice,
+            "Response Not Sent: The session is no longer available. The response was not sent."
         );
     }
 }

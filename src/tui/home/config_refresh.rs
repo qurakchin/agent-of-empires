@@ -102,6 +102,8 @@ impl HomeView {
         self.show_shortcut_bar = config.session.show_shortcut_bar;
         let terminal_row_changed = self.show_terminal_row != config.session.show_terminal_row;
         self.show_terminal_row = config.session.show_terminal_row;
+        self.status_flash_durations =
+            overlays::StatusFlashDurations::from_session_config(&config.session);
         self.set_link_prefixes(&config.session.preview_link_prefixes);
         self.agent_clipboard_forward =
             config.tmux.clipboard != crate::session::config::TmuxSettingMode::Disabled;

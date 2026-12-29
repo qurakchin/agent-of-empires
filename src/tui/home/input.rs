@@ -6,6 +6,7 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::bindings::{self, ActionId};
+use super::overlays;
 use super::plugin_pages::{PageIntent, PageKey};
 use super::{
     live_send, DragKind, HomeView, InfoSelection, NamespaceIntent, PendingExtensionDecision,
@@ -461,7 +462,7 @@ impl HomeView {
         ));
     }
 
-    fn new_session_delete_dialog(
+    pub(super) fn new_session_delete_dialog(
         &self,
         instance: &Instance,
         config: DeleteDialogConfig,
@@ -801,27 +802,30 @@ impl HomeView {
         }
 
         if command_is_empty {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Warning,
                 "Tool command missing",
                 &format!("Tool '{}' has no command configured", tool_name),
-            ));
+            );
             return None;
         }
 
         let Some(session_id) = self.selected_session.clone() else {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "No session selected",
                 "Select a session before running a background tool.",
-            ));
+            );
             return None;
         };
 
         if let Some(inst) = self.get_instance(&session_id) {
             if matches!(inst.status, Status::Creating | Status::Deleting) {
-                self.info_dialog = Some(InfoDialog::new(
+                self.flash_notice(
+                    overlays::FlashLevel::Info,
                     "Session not ready",
                     "This session is still being created or deleted.",
-                ));
+                );
                 return None;
             }
         }
@@ -1808,10 +1812,11 @@ impl HomeView {
             }
         }
         if count == 0 {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "Trash is empty",
                 "There are no trashed sessions to delete.",
-            ));
+            );
             return;
         }
         let noun = if count == 1 { "session" } else { "sessions" };
@@ -3518,10 +3523,11 @@ impl HomeView {
                                 self.info_dialog = Some(reply_error_dialog(&error));
                             }
                         } else {
-                            self.info_dialog = Some(InfoDialog::new(
+                            self.notify_graded(
+                                overlays::FlashLevel::Error,
                                 "Response Not Sent",
                                 "The session is no longer available. The response was not sent.",
-                            ));
+                            );
                         }
                     }
                 }
@@ -3559,10 +3565,11 @@ impl HomeView {
                                 snapshot,
                             } => {
                                 if self.get_instance(&session_id).is_none() {
-                                    self.info_dialog = Some(InfoDialog::new(
+                                    self.notify_graded(
+                                        overlays::FlashLevel::Error,
                                         "Response Not Sent",
                                         "The session is no longer available. The response was not sent.",
-                                    ));
+                                    );
                                     return None;
                                 }
                                 let Some(prompt) = snapshot.prompt.as_ref() else {
@@ -4060,18 +4067,30 @@ impl HomeView {
                 if self.selected_group.is_some() {
                     self.prompt_archive_selected_group();
                 } else if let Err(e) = self.toggle_archive_at_cursor() {
-                    self.info_dialog = Some(InfoDialog::new("Archive not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Archive not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             id @ (ActionId::MoveRowUp | ActionId::MoveRowDown) => {
                 let delta = if id == ActionId::MoveRowUp { -1 } else { 1 };
                 if let Err(e) = self.move_row_at_cursor(delta) {
-                    self.info_dialog = Some(InfoDialog::new("Order not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Order not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             ActionId::TogglePin => {
                 if let Err(e) = self.toggle_pin_at_cursor() {
-                    self.info_dialog = Some(InfoDialog::new("Pin not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Pin not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             // Snooze shares non-strict `h` with the vim-style collapse, which a header keeps.
@@ -4082,7 +4101,11 @@ impl HomeView {
             }
             ActionId::ToggleSnooze => {
                 if let Err(e) = self.toggle_snooze_at_cursor() {
-                    self.info_dialog = Some(InfoDialog::new("Snooze not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Snooze not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             ActionId::ToggleHidden => match self.hide_target_at_cursor() {
@@ -4091,7 +4114,11 @@ impl HomeView {
             },
             ActionId::ToggleUnread => {
                 if let Err(e) = self.toggle_unread_at_cursor() {
-                    self.info_dialog = Some(InfoDialog::new("Unread not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Unread not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             ActionId::ToggleContainer => self.toggle_container_for_selected(),
@@ -4111,7 +4138,11 @@ impl HomeView {
             ActionId::EmptyTrash => self.prompt_empty_trash(),
             ActionId::UndoOrderChange => {
                 if let Err(e) = self.undo_order_change() {
-                    self.info_dialog = Some(InfoDialog::new("Order not restored", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Order not restored",
+                        &e.to_string(),
+                    );
                 }
             }
             ActionId::RestoreTrash => self.restore_selected_from_trash(),
@@ -4151,10 +4182,11 @@ impl HomeView {
             return;
         }
         if self.creating_stub_id.is_some() {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "Please Wait",
                 "A session is already being created. Wait for it to finish or press Ctrl+C to cancel.",
-            ));
+            );
             return;
         }
         // Same gate as `open_new_session_dialog`: with no agent available the dialog has
@@ -4427,10 +4459,11 @@ impl HomeView {
             return;
         }
         if self.creating_stub_id.is_some() {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "Please Wait",
                 "A session is already being created. Wait for it to finish or press Ctrl+C to cancel.",
-            ));
+            );
             return;
         }
         if !self.available_tools.any_in_profiles() {
@@ -4490,13 +4523,14 @@ impl HomeView {
             // `session/fork` would be refused and silently downgrade to `session/new`,
             // handing back an empty session the user thinks is a fork.
             if !parent_can_fork_structured {
-                self.info_dialog = Some(InfoDialog::new(
-                        "Fork not supported",
-                        &format!(
-                            "The '{}' agent cannot fork a structured view session. Fork is available for agents that support the ACP fork capability, such as Claude.",
-                            tool
-                        ),
-                    ));
+                self.flash_notice(
+                    overlays::FlashLevel::Warning,
+                    "Fork not supported",
+                    &format!(
+                        "The '{}' agent cannot fork a structured view session. Fork is available for agents that support the ACP fork capability, such as Claude.",
+                        tool
+                    ),
+                );
                 return;
             }
             if let Some(reason) = sandbox_refusal {
@@ -4507,10 +4541,11 @@ impl HomeView {
             // `terminal_fork_seed`, so no `ForkDenied` describes it. Named as
             // ACP so it cannot read as the terminal preallocated refusal.
             let Some(acp_id) = parent_acp_session_id.filter(|s| !s.is_empty()) else {
-                self.info_dialog = Some(InfoDialog::new(
+                self.flash_notice(
+                    overlays::FlashLevel::Info,
                     "Nothing to fork yet",
                     "This session has no captured ACP conversation to fork from. Send it at least one message first.",
-                ));
+                );
                 return;
             };
             crate::session::ForkSeed::Structured {
@@ -4524,7 +4559,7 @@ impl HomeView {
                     crate::session::fork::terminal_fork_seed(parent_ref, child_id, parent)
                 }
                 Err(error) => {
-                    self.info_dialog = Some(InfoDialog::new("Fork not supported", &error));
+                    self.flash_notice(overlays::FlashLevel::Warning, "Fork not supported", &error);
                     return;
                 }
             };
@@ -4759,10 +4794,11 @@ impl HomeView {
             .find(|observation| observation.target == target)
             .map(|observation| &observation.pane)
         else {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "Kill Tool",
                 "Tool ownership has not been observed yet. Wait for the runtime snapshot.",
-            ));
+            );
             return;
         };
         let recovery_only = self
@@ -4810,10 +4846,11 @@ impl HomeView {
     fn open_diff_for_selected(&mut self) {
         // Open diff view - requires a selected session.
         let Some(session_id) = &self.selected_session else {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "No Session Selected",
                 "Select a session to view its diff.",
-            ));
+            );
             return;
         };
 
@@ -4844,10 +4881,11 @@ impl HomeView {
         // A session on a non-git project runs in place, so there is no repo to diff
         // against; say so rather than surfacing the git layer's raw error.
         if !crate::git::GitWorktree::is_git_repo(&repo_path) {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "No Git Repository",
                 "This session runs in place in a non-git directory, so there is no diff to show.",
-            ));
+            );
             return;
         }
 
@@ -4863,10 +4901,11 @@ impl HomeView {
     /// Ask the daemon to auto-name the selected canonical session.
     fn auto_name_selected(&mut self) -> Option<Action> {
         let Some(id) = self.selected_session.clone() else {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "No Session Selected",
                 "Select a session to auto-name it.",
-            ));
+            );
             return None;
         };
         Some(Action::SmartRenameNow(id))
@@ -5007,10 +5046,11 @@ impl HomeView {
                     let id = id.clone();
                     self.toggle_terminal_mode(&id);
                 } else {
-                    self.info_dialog = Some(InfoDialog::new(
+                    self.flash_notice(
+                        overlays::FlashLevel::Info,
                         "Not Available",
                         "Only sandboxed sessions support container terminals. This session runs directly on the host.",
-                    ));
+                    );
                 }
             }
         }
@@ -5977,10 +6017,11 @@ impl HomeView {
             self.set_group_collapsed(group, !collapsed, NamespaceIntent::Plain)
         })();
         if let Err(error) = result {
-            self.info_dialog = Some(InfoDialog::new(
+            self.notify_graded(
+                overlays::FlashLevel::Error,
                 "Could Not Collapse Group",
                 &error.to_string(),
-            ));
+            );
         }
     }
 
@@ -6686,20 +6727,32 @@ impl HomeView {
                 // The right-click already moved the cursor onto the row, so the
                 // toggle acts on the same session the menu was opened for.
                 if let Err(e) = self.toggle_archive_at_cursor() {
-                    self.info_dialog = Some(InfoDialog::new("Archive not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Archive not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             ContextMenuAction::ToggleSnooze => {
                 // Same cursor-on-the-clicked-row guarantee as ToggleArchive: snoozing an
                 // active row opens the duration picker, unsnoozing wakes it.
                 if let Err(e) = self.toggle_snooze_at_cursor() {
-                    self.info_dialog = Some(InfoDialog::new("Snooze not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Snooze not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             ContextMenuAction::ToggleUnread => {
                 // Same cursor-on-the-clicked-row guarantee as ToggleArchive.
                 if let Err(e) = self.toggle_unread_at_cursor() {
-                    self.info_dialog = Some(InfoDialog::new("Unread not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Unread not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             ContextMenuAction::NewSession => self.open_new_session_dialog(),
@@ -6713,7 +6766,11 @@ impl HomeView {
                     None => Ok(()),
                 };
                 if let Err(e) = result {
-                    self.info_dialog = Some(InfoDialog::new("Reach not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "Reach not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             ContextMenuAction::SetYolo(yolo) => {
@@ -6722,7 +6779,11 @@ impl HomeView {
                     None => Ok(()),
                 };
                 if let Err(e) = result {
-                    self.info_dialog = Some(InfoDialog::new("YOLO not changed", &e.to_string()));
+                    self.notify_graded(
+                        overlays::FlashLevel::Error,
+                        "YOLO not changed",
+                        &e.to_string(),
+                    );
                 }
             }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
@@ -6810,10 +6871,11 @@ impl HomeView {
     /// The dialog itself, for a toolset already resolved.
     pub(super) fn open_new_session_dialog_with(&mut self, tools: crate::tmux::AvailableTools) {
         if self.creating_stub_id.is_some() {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "Please Wait",
                 "A session is already being created. Wait for it to finish or press Ctrl+C to cancel.",
-            ));
+            );
             return;
         }
         if !tools.any_in_profiles() {
@@ -7157,24 +7219,27 @@ impl HomeView {
             return;
         };
         let Some(wt) = worktree_info else {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "Not a Worktree Session",
                 "This session does not use a worktree, so it has no workdir name to edit.",
-            ));
+            );
             return;
         };
         if !wt.managed_by_aoe {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Warning,
                 "Worktree Not Managed by AoE",
                 "This worktree was attached rather than created by AoE, so its workdir name cannot be edited.",
-            ));
+            );
             return;
         }
         if status.blocks_worktree_edit() {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Warning,
                 "Session Active",
                 "Stop the session before editing its workdir name.",
-            ));
+            );
             return;
         }
         let current_dir = std::path::Path::new(&project_path)
@@ -7199,7 +7264,11 @@ impl HomeView {
             } else {
                 "Terminals cannot be deleted directly. Switch to Structured View (press 't') and delete the agent session instead."
             };
-            self.info_dialog = Some(InfoDialog::new("Cannot Delete Terminal", hint));
+            self.flash_notice(
+                overlays::FlashLevel::Warning,
+                "Cannot Delete Terminal",
+                hint,
+            );
             return;
         }
         if let Some(session_id) = &self.selected_session {
@@ -7215,7 +7284,11 @@ impl HomeView {
                         .filter(|reservation| reservation.op == LifecycleOperation::Purge)
                         .and_then(|reservation| std::num::NonZeroU64::new(reservation.generation));
                     let Some(generation) = expected_generation else {
-                        self.info_dialog = Some(InfoDialog::new("Cannot Forget Purge", "No canonical purge owner is available. Wait for current runtime state and reopen this action."));
+                        self.notify_graded(
+                            overlays::FlashLevel::Warning,
+                            "Cannot Forget Purge",
+                            "No canonical purge owner is available. Wait for current runtime state and reopen this action.",
+                        );
                         return;
                     };
                     let message = format!("'{}' has a pending purge. Forget this exact purge owner? Runtime cleanup will be scheduled; worktrees and branches are not cleaned up by this action.", inst.title);
@@ -8512,7 +8585,7 @@ impl HomeView {
             }
             LiveSendDrift::Dialog(reason) => {
                 self.exit_live_send_and_restore_sizing(state);
-                self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+                self.flash_notice(overlays::FlashLevel::Warning, "Live mode ended", reason);
                 true
             }
         }
@@ -8525,7 +8598,11 @@ impl HomeView {
                     == crate::tmux::SessionExistence::Absent;
             if pane_gone {
                 self.exit_live_send_and_restore_sizing(state);
-                self.info_dialog = Some(InfoDialog::new("Live mode ended", key.ended()));
+                self.flash_notice(
+                    overlays::FlashLevel::Warning,
+                    "Live mode ended",
+                    key.ended(),
+                );
                 return true;
             }
             return false;
@@ -8541,7 +8618,7 @@ impl HomeView {
                 _ => "Session was deleted while live mode was active.",
             };
             self.exit_live_send_and_restore_sizing(state);
-            self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+            self.flash_notice(overlays::FlashLevel::Warning, "Live mode ended", reason);
             return true;
         };
         match projection_drift {
@@ -8551,10 +8628,11 @@ impl HomeView {
                 candidate.tmux_name = tmux_name.clone();
                 if self.live_send_pane_gone(&candidate, inst) {
                     self.exit_live_send_and_restore_sizing(state);
-                    self.info_dialog = Some(InfoDialog::new(
+                    self.flash_notice(
+                        overlays::FlashLevel::Warning,
                         "Live mode ended",
                         "tmux pane went away while live mode was active.",
-                    ));
+                    );
                     return true;
                 }
                 self.retarget_live_send_on_rename(title, tmux_name);
@@ -8562,16 +8640,17 @@ impl HomeView {
             }
             Some(LiveSendDrift::Dialog(reason)) => {
                 self.exit_live_send_and_restore_sizing(state);
-                self.info_dialog = Some(InfoDialog::new("Live mode ended", reason));
+                self.flash_notice(overlays::FlashLevel::Warning, "Live mode ended", reason);
                 true
             }
             None => {
                 if self.live_send_pane_gone(state, inst) {
                     self.exit_live_send_and_restore_sizing(state);
-                    self.info_dialog = Some(InfoDialog::new(
+                    self.flash_notice(
+                        overlays::FlashLevel::Warning,
                         "Live mode ended",
                         "tmux pane went away while live mode was active.",
-                    ));
+                    );
                     return true;
                 }
                 false
@@ -8610,7 +8689,8 @@ impl HomeView {
         if !lock_lost {
             // The exiting worker restores sizing only if it still owns the window.
             self.teardown_live_send();
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Warning,
                 "Live mode ended",
                 if let live_send::LiveSendTarget::Page(key) = &state.target {
                     key.ended()
@@ -8619,7 +8699,7 @@ impl HomeView {
                 } else {
                     "Can no longer confirm the agent in the original pane."
                 },
-            ));
+            );
             return true;
         }
         // A dead session also fails the worker's ownership refresh, so prefer the
@@ -8759,20 +8839,22 @@ impl HomeView {
                 .and_then(|approvals| approvals.first())
                 .cloned()
             else {
-                self.info_dialog = Some(InfoDialog::new(
+                self.flash_notice(
+                    overlays::FlashLevel::Info,
                     "No Pending Approval",
                     "The daemon has no pending approval for this session.",
-                ));
+                );
                 return;
             };
             // A choice list is answers, not allow/deny: the generic dialog has no labels
             // to show and its Allow would answer the agent's first option. Send the user
             // where the choices are rendered.
             if approval.choice {
-                self.info_dialog = Some(InfoDialog::new(
+                self.flash_notice(
+                    overlays::FlashLevel::Info,
                     "Answer in the Structured View",
                     "This request offers several answers, not allow/deny. Open the structured view to pick one.",
-                ));
+                );
                 return;
             }
             self.session_dialog_target = self.selected_dialog_target();
@@ -8803,10 +8885,11 @@ impl HomeView {
         // Reply-enabled integrations fail closed instead of falling through to terminal keys.
         if crate::plugin::agent_integration::replies_configured(inst) {
             let Some(snapshot) = crate::plugin::agent_integration::snapshot(inst) else {
-                self.info_dialog = Some(InfoDialog::new(
+                self.notify_graded(
+                    overlays::FlashLevel::Error,
                     "Integration Unavailable",
                     "The approved provider report is missing, stale, or invalid. No response was sent.",
-                ));
+                );
                 return;
             };
             if let Some(prompt) = snapshot.prompt.clone() {
@@ -8862,10 +8945,11 @@ impl HomeView {
                 return;
             }
             // An approved integration never falls back to provider-specific key mappings.
-            self.info_dialog = Some(InfoDialog::new(
+            self.notify_graded(
+                overlays::FlashLevel::Error,
                 "Integration Unavailable",
                 "The approved provider report has no active prompt. No response was sent.",
-            ));
+            );
             return;
         }
 
@@ -8902,10 +8986,11 @@ impl HomeView {
             .quick_response_agent()
             .and_then(|a| a.permission_response)
         else {
-            self.info_dialog = Some(InfoDialog::new(
+            self.flash_notice(
+                overlays::FlashLevel::Info,
                 "Not Supported",
                 &format!("{} doesn't support quick permission responses yet.", tool),
-            ));
+            );
             return;
         };
         self.session_dialog_target = self.selected_dialog_target();

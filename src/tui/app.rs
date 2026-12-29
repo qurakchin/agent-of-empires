@@ -898,6 +898,7 @@ impl App {
             }
 
             let post_key_deadline = last_live_key_at.map(|t| t + POST_KEY_WAKE_DELAY);
+            let status_flash_deadline = self.home.next_status_flash_deadline();
             let mut woke_via_post_key = false;
             // The capture worker notifies on changed pane content.
             let preview_wake = self.home.preview_wake.clone();
@@ -1506,6 +1507,12 @@ impl App {
                     woke_via_post_key = true;
                     last_live_key_at = None;
                 }
+                _ = async {
+                    match status_flash_deadline {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 _ = async {
                     #[cfg(unix)]
                     match sighup {

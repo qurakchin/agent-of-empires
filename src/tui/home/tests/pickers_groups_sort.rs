@@ -686,9 +686,12 @@ fn test_terminal_view_keys() {
 
     assert!(view.info_dialog.is_none());
     view.handle_key(key(KeyCode::Char('d')), None);
-    assert!(view.info_dialog.is_some());
+    assert!(view.info_dialog.is_none());
+    assert!(view
+        .status_flash_text()
+        .is_some_and(|t| t.starts_with("Cannot Delete Terminal")));
     assert!(view.unified_delete_dialog.is_none());
-    view.info_dialog = None;
+    view.status_flash = None;
 
     view.handle_key(key(KeyCode::Char('t')), None);
     assert_eq!(view.view_mode, ViewMode::Structured);
@@ -1177,7 +1180,10 @@ async fn test_delete_group_with_sessions_updates_groups_field() {
     .expect_err("a fresh reservation rejects the entire group transaction");
     assert_eq!(payload_bytes("test"), before);
     assert!(
-        view.info_dialog.is_some(),
+        view.info_dialog.is_some()
+            || view
+                .status_flash_text()
+                .is_some_and(|t| t.contains("Runtime change")),
         "the definitive busy rejection is surfaced"
     );
     let rejected = storage.load().unwrap();

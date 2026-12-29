@@ -1,5 +1,6 @@
 //! Opening the dialogs the list view owns.
 
+use super::overlays;
 use super::*;
 
 impl HomeView {
@@ -321,19 +322,22 @@ impl HomeView {
         id: &str,
         project: &crate::session::Project,
     ) {
-        self.info_dialog = Some(
-            match self.add_project_to_session(id, std::path::Path::new(&project.path)) {
-                Ok(()) => InfoDialog::new(
-                    "Attaching Project",
-                    &format!(
-                        "Attaching '{}'. Creating the worktree can take a moment; this dialog \
-                     updates when it finishes.",
-                        project.name,
-                    ),
+        match self.add_project_to_session(id, std::path::Path::new(&project.path)) {
+            Ok(()) => self.flash_notice(
+                overlays::FlashLevel::Info,
+                "Attaching Project",
+                &format!(
+                    "Attaching '{}'. Creating the worktree can take a moment.",
+                    project.name,
                 ),
-                Err(e) => InfoDialog::new("Could Not Attach Project", &format!("{e:#}")),
-            },
-        );
+            ),
+            Err(e) => {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Could Not Attach Project",
+                    &format!("{e:#}"),
+                ));
+            }
+        }
     }
 }
 

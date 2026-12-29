@@ -1,5 +1,6 @@
 //! Canonical runtime projection and local system-health sampling.
 
+use super::overlays;
 use super::*;
 use crate::session::Status;
 
@@ -1215,11 +1216,14 @@ impl HomeView {
             // user is mid-read on.
             ApprovalResolution::Gone => {
                 self.remove_structured_pending_approval(&result.session_id, &result.nonce);
-                if self.info_dialog.is_none() {
-                    self.info_dialog = Some(InfoDialog::new(
+                if self.info_dialog.is_none()
+                    && !self.has_active_flash_above(overlays::FlashLevel::Info)
+                {
+                    self.flash_notice(
+                        overlays::FlashLevel::Info,
                         "Already Resolved",
                         "This approval was already answered elsewhere.",
-                    ));
+                    );
                 }
             }
             // Transient failure: leave the card cleared and surface the error. The still
@@ -1304,7 +1308,7 @@ impl HomeView {
         }
     }
 
-    fn apply_runtime_outcomes(&mut self, promote_dialogs: bool) -> bool {
+    pub(super) fn apply_runtime_outcomes(&mut self, promote_dialogs: bool) -> bool {
         use crate::daemon::{NamespaceOutcome, ReorderOutcome};
         use crate::tui::session_feed::{CommandFailure, SessionCommandOutcome};
         let row_outcomes = self.session_feed.drain_session_outcomes();
@@ -1388,11 +1392,11 @@ impl HomeView {
                 }
                 SessionCommandOutcome::ProjectAttached(receipt) => {
                     if self
-                        .info_dialog
+                        .status_flash
                         .as_ref()
-                        .is_some_and(|dialog| dialog.title() == "Attaching Project")
+                        .is_some_and(|flash| flash.text.starts_with("Attaching Project"))
                     {
-                        self.info_dialog = None;
+                        self.status_flash = None;
                     }
                     let attached = receipt.outcome.attached;
                     self.record_runtime_message(format!(
@@ -1528,14 +1532,11 @@ impl HomeView {
             changed = true;
         }
         if promote_dialogs
-            && !self.has_non_live_send_overlay()
             && !self.runtime_outcome_messages.is_empty()
+            && !self.has_non_live_send_overlay()
         {
-            let messages = std::mem::take(&mut self.runtime_outcome_messages);
-            self.info_dialog = Some(InfoDialog::sized_to_fit(
-                "Runtime change",
-                &messages.join("\n"),
-            ));
+            let joined = std::mem::take(&mut self.runtime_outcome_messages).join("\n");
+            self.notify_graded(overlays::FlashLevel::Warning, "Runtime change", &joined);
             changed = true;
         }
         changed
