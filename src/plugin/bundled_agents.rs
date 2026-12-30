@@ -78,6 +78,9 @@ static ANTIGRAVITY: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&ANTIGRAVITY_MANIFEST.agent_integrations[0], false)
         .expect("bundled Antigravity fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_antigravity_status;
+    // Homebrew Cask's `agy` wrapper execs a binary named `antigravity`, so the
+    // process table reports `antigravity` rather than `agy`.
+    definition.retired_binaries = &["antigravity"];
     definition.sidecar_hooks = Some(crate::agents::SidecarHooks {
         host_config_subpath: ".gemini/config/hooks.json",
         sandbox_config_subpath: ".gemini/config/hooks.json",

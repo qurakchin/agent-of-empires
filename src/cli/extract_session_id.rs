@@ -341,19 +341,33 @@ fn antigravity_conversation_id(value: &serde_json::Value) -> AntigravityIdResult
         || value
             .get("parentConversationId")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty())
+            .is_some_and(|s| !s.trim().is_empty())
         || value
             .get("parent_conversation_id")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty());
+            .is_some_and(|s| !s.trim().is_empty());
     if is_subagent {
         return AntigravityIdResult::Subagent;
     }
-    match value
+    let conv_id = value
         .get("conversationId")
         .and_then(|v| v.as_str())
-        .or_else(|| value.get("conversation_id").and_then(|v| v.as_str()))
-    {
+        .or_else(|| value.get("conversation_id").and_then(|v| v.as_str()));
+    // Swarm workers run as peer conversations without isSubagent / parentConversationId;
+    // instead they carry rootConversationId pointing to the coordinator while conversationId
+    // is the worker's own UUID.
+    let root_id = value
+        .get("rootConversationId")
+        .and_then(|v| v.as_str())
+        .or_else(|| value.get("root_conversation_id").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(root) = root_id {
+        if conv_id.map(str::trim) != Some(root) {
+            return AntigravityIdResult::Subagent;
+        }
+    }
+    match conv_id {
         Some(sid) => AntigravityIdResult::Foreground(sid),
         None => AntigravityIdResult::Missing,
     }
@@ -666,6 +680,77 @@ mod tests {
         let sub3 = format!(r#"{{"conversation_id":"{OTHER}","parent_conversation_id":"{UUID}"}}"#);
         run_inner(sub3.as_bytes(), "agy_camel", field, None).unwrap();
         assert_eq!(read_sidecar(&base, "agy_camel").as_deref(), Some(UUID));
+
+        // Swarm worker payloads carry rootConversationId != conversationId without
+        // isSubagent / parentConversationId and must not overwrite the coordinator id.
+        let swarm_worker_camel =
+            format!(r#"{{"conversationId": "{OTHER}", "rootConversationId": "{UUID}"}}"#);
+        run_inner(swarm_worker_camel.as_bytes(), "agy_camel", field, None).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_camel").as_deref(), Some(UUID));
+
+        let swarm_worker_snake =
+            format!(r#"{{"conversation_id":"{OTHER}","root_conversation_id":"{UUID}"}}"#);
+        run_inner(swarm_worker_snake.as_bytes(), "agy_camel", field, None).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_camel").as_deref(), Some(UUID));
+
+        // Coordinator payload (rootConversationId == conversationId) updates normally.
+        let coordinator =
+            format!(r#"{{"conversationId": "{OTHER}", "rootConversationId": "{OTHER}"}}"#);
+        run_inner(coordinator.as_bytes(), "agy_camel", field, None).unwrap();
+        assert_eq!(read_sidecar(&base, "agy_camel").as_deref(), Some(OTHER));
+    }
+
+    #[test]
+    fn antigravity_binary_family_rejects_nested_homebrew_antigravity_under_zagy() {
+        let family = crate::agents::binary_family("agy");
+        assert!(family.contains(&"agy"), "{family:?}");
+        assert!(family.contains(&"antigravity"), "{family:?}");
+        assert_eq!(crate::agents::binary_family("antigravity"), family);
+
+        // Foreground coordinator hook: zagy (100) -> antigravity (200) -> sh (300)
+        let foreground = |pid: u32| -> Option<(u32, String)> {
+            match pid {
+                300 => Some((200, "/bin/sh".into())),
+                200 => Some((
+                    100,
+                    "/opt/homebrew/Caskroom/antigravity-cli/1.5.25/antigravity".into(),
+                )),
+                100 => Some((1, "/Users/test/.local/bin/zagy".into())),
+                _ => None,
+            }
+        };
+        assert!(walk_reaches_single_agent(
+            300,
+            100,
+            &family,
+            Some("zagy"),
+            foreground
+        ));
+
+        // Nested `agy -p`: zagy (100) -> antigravity (200) -> bash (250) -> antigravity (350) -> sh (400)
+        let nested = |pid: u32| -> Option<(u32, String)> {
+            match pid {
+                400 => Some((350, "/bin/sh".into())),
+                350 => Some((
+                    250,
+                    "/opt/homebrew/Caskroom/antigravity-cli/1.5.25/antigravity".into(),
+                )),
+                250 => Some((200, "/bin/bash".into())),
+                200 => Some((
+                    100,
+                    "/opt/homebrew/Caskroom/antigravity-cli/1.5.25/antigravity".into(),
+                )),
+                100 => Some((1, "/Users/test/.local/bin/zagy".into())),
+                _ => None,
+            }
+        };
+        assert!(!walk_reaches_single_agent(
+            400,
+            100,
+            &family,
+            Some("zagy"),
+            nested
+        ));
     }
 
     #[test]

@@ -142,8 +142,9 @@ fn styled_lines(capture: &str) -> Vec<(String, Vec<Cell>)> {
 }
 
 /// The box is the last two rules starting at column 0, with `prompt` on the row below the top
-/// one. Every row a person types is indented, so typed text cannot pass for either; any other
-/// layout is `Unknown`.
+/// one (or the immediately preceding rule pair when a compact non-prompt footer bar such as
+/// Antigravity's Swarm or background-task bar sits between the last two rules). Every row a person
+/// types is indented, so typed text cannot pass for either; any other layout is `Unknown`.
 pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
     let lines = styled_lines(capture);
     let mut rules = lines
@@ -152,17 +153,34 @@ pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
         .rev()
         .filter(|(_, (text, _))| super::region::line_is_horizontal_rule(text.trim_end()))
         .map(|(row, _)| row);
-    let (Some(bottom), Some(top)) = (rules.next(), rules.next()) else {
+    let (Some(mut bottom), Some(mut top)) = (rules.next(), rules.next()) else {
         return InputLine::Unknown;
     };
     // Adjacent rules leave no row for the prompt.
     if bottom == top + 1 {
         return InputLine::Unknown;
     }
-    let (text, cells) = &lines[top + 1];
-    let Some(glyph) = prompt.find(text) else {
+    let glyph = if let Some(m) = prompt.find(&lines[top + 1].0) {
+        m
+    } else if bottom - top <= 4 {
+        // Step past one compact footer bar (1–3 content rows, e.g. Swarm status bar)
+        // directly beneath the composer box.
+        let Some(upper_top) = rules.next() else {
+            return InputLine::Unknown;
+        };
+        if top == upper_top + 1 {
+            return InputLine::Unknown;
+        }
+        bottom = top;
+        top = upper_top;
+        let Some(m) = prompt.find(&lines[top + 1].0) else {
+            return InputLine::Unknown;
+        };
+        m
+    } else {
         return InputLine::Unknown;
     };
+    let (text, cells) = &lines[top + 1];
     let glyph = text[..glyph.end()].chars().count();
     let mut cells = cells[glyph..]
         .iter()
@@ -312,5 +330,26 @@ mod tests {
             agy("Do you trust the contents?\n\x1b[94m> Yes, I trust this folder\x1b[39m"),
             InputLine::Unknown
         );
+
+        // Swarm status bar below the composer adds a third horizontal rule.
+        let swarm_bar =
+            "  \u{25cf} Swarm(rfcs) \u{b7} 3 waiting \u{b7} alt+s board \u{b7} alt+x dismiss";
+        let swarm_bottom = "\x1b[90m────────────────────";
+        for (body, want) in [
+            ("\x1b[94m>\x1b[39m", InputLine::Empty),
+            ("\x1b[94m>\x1b[39m ", InputLine::Empty),
+            ("\x1b[94m>\x1b[39m follow up on worker-2", InputLine::Draft),
+        ] {
+            let capture = format!(
+                "{top}\n{body}\n{bottom}\n{swarm_bar}\n{swarm_bottom}\n? for shortcuts\nQ[0] \u{b7} auto:on"
+            );
+            assert_eq!(agy(&capture), want, "swarm bar: {body:?}");
+        }
+
+        // A tall non-prompt block (>3 rows) between the last two rules must not reach into scrollback.
+        let tall_block = format!(
+            "{top}\n\x1b[94m>\x1b[39m old scrollback\n{bottom}\nline1\nline2\nline3\nline4\n{swarm_bottom}"
+        );
+        assert_eq!(agy(&tall_block), InputLine::Unknown);
     }
 }

@@ -5743,5 +5743,27 @@ esc to cancel                    Gemini 3.1 Pro \u{b7} low";
                 "{expected_rule}",
             );
         }
+
+        // 8. Swarm status bar below the composer:
+        //    - idle Swarm bar (`● Swarm(...)`) with static zagy title stays Idle
+        //    - active Swarm bar (`⠋ Swarm(...)`) reports Running via spinner
+        let swarm_idle_screen = format!(
+            "{rule}\n>\n{rule}\n  \u{25cf} Swarm(rfcs) \u{b7} 3 waiting \u{b7} alt+s board \u{b7} alt+x dismiss\n{rule}\n{parked_footer}\nQ[0] \u{b7} auto:on"
+        );
+        assert_eq!(
+            detect_agy(
+                &swarm_idle_screen,
+                "\u{2836}\u{2836}0\u{2726} Swarm",
+                idle_hook
+            ),
+            ("hook_idle", Some(Status::Idle)),
+        );
+        let swarm_active_screen = format!(
+            "{rule}\n>\n{rule}\n  \u{280b} Swarm(rfcs) \u{b7} 1 working, 2 waiting \u{b7} alt+s board \u{b7} alt+x dismiss\n{rule}\n{parked_footer}\nQ[0] \u{b7} auto:on"
+        );
+        assert_eq!(
+            detect_agy(&swarm_active_screen, "", idle_hook),
+            ("spinner", Some(Status::Running)),
+        );
     }
 }

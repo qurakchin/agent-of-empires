@@ -352,22 +352,33 @@ impl<'a> Screen<'a> {
         self.joined.get_or_init(|| self.recent.join("\n"))
     }
 
-    /// The box's prompt sits at column 0 below the upper of the last two rules there. Typed rows
-    /// are indented, so a prompt glyph pasted into a draft is not it. Without such a box, the last
-    /// matching row.
+    /// The box's prompt sits at column 0 below the upper of the last two rules there (or the
+    /// immediately preceding rule pair when a compact non-prompt footer bar such as Antigravity's
+    /// Swarm bar sits between the last two rules). Typed rows are indented, so a prompt glyph
+    /// pasted into a draft is not it. Without such a box, the last matching row.
     fn prompt_line(&self, input_box: &InputBox) -> Option<usize> {
-        let is_prompt = |line: &str| input_box.prompt.is_match(line);
+        let is_prompt_at_col0 = |row: usize| {
+            let line = self.recent[row];
+            !line.starts_with(char::is_whitespace) && input_box.prompt.is_match(line)
+        };
         let mut rules = (0..self.recent.len())
             .rev()
             .filter(|row| line_is_horizontal_rule(self.recent[*row].trim_end()));
-        rules
-            .nth(1)
-            .map(|top| top + 1)
-            .filter(|row| {
-                let line = self.recent[*row];
-                !line.starts_with(char::is_whitespace) && is_prompt(line)
-            })
-            .or_else(|| self.recent.iter().rposition(|line| is_prompt(line)))
+        if let (Some(bottom), Some(top)) = (rules.next(), rules.next()) {
+            if bottom > top + 1 && is_prompt_at_col0(top + 1) {
+                return Some(top + 1);
+            }
+            if bottom > top + 1 && bottom - top <= 4 {
+                if let Some(upper_top) = rules.next() {
+                    if top > upper_top + 1 && is_prompt_at_col0(upper_top + 1) {
+                        return Some(upper_top + 1);
+                    }
+                }
+            }
+        }
+        self.recent
+            .iter()
+            .rposition(|line| input_box.prompt.is_match(line))
     }
 
     fn compute_above_input_box(&self, input_box: &InputBox) -> Option<String> {

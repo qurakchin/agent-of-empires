@@ -76,24 +76,51 @@ pub(crate) fn status_command_for_event(
     )
 }
 
-/// Skips the write when the pane has published a `session_id` and stdin names another one. Claude's
-/// background daemon starts from whichever pane needs it first and hands that pane's `AOE_*` env to
-/// every conversation it runs, so their hooks arrive here carrying a foreign `session_id`. The
-/// sidecar is trustworthy because `aoe __extract-session-id` refuses daemon workers. A missing or
-/// malformed sidecar keeps the write, and so does a payload that is not compact JSON, which Claude
-/// emits.
-fn session_binding_guard(bound: bool) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionBinding {
+    None,
+    Claude,
+    Antigravity,
+}
+
+/// Skips the write when the pane has published a `session_id` and stdin names another one.
+///
+/// Claude's background daemon starts from whichever pane needs it first and hands that pane's
+/// `AOE_*` env to every conversation it runs, so their hooks arrive here carrying a foreign
+/// `session_id`. Antigravity Swarm workers and nested `agy -p` subprocesses similarly run under
+/// the coordinator pane's `AOE_*` env with their own `conversationId` (and Go's `protojson`
+/// formatter randomly emits `":"` or `": "`). The sidecar is trustworthy because
+/// `aoe __extract-session-id` refuses daemon workers, subagents, Swarm workers, and nested agents.
+/// A missing or malformed sidecar keeps the write.
+fn session_binding_guard(binding: SessionBinding) -> String {
     let leaf =
         "L=session_id; [ -z \"${AOE_SESSION_SOURCE:-}\" ] || L=\"session_id.$AOE_SESSION_SOURCE\"; ";
     let mut read = format!(
         "SID=; {leaf}\
          case \"$L\" in *[!0-9a-z._-]*) ;; *) {{ read SID < \"$D/$L\"; }} 2>/dev/null ;; esac; "
     );
-    if bound {
-        read.push_str(
-            "case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
-             *) [ \"${#SID}\" -gt 256 ] || case \"$IN\" in *\\\"session_id\\\":\\\"$SID\\\"*) ;; *) exit 0 ;; esac ;; esac; ",
-        );
+    match binding {
+        SessionBinding::None => {}
+        SessionBinding::Claude => {
+            read.push_str(
+                "case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
+                 *) [ \"${#SID}\" -gt 256 ] || case \"$IN\" in *\\\"session_id\\\":\\\"$SID\\\"*) ;; *) exit 0 ;; esac ;; esac; ",
+            );
+        }
+        SessionBinding::Antigravity => {
+            read.push_str(
+                "case \"$IN\" in \
+                 *\\\"isSubagent\\\":true*|*\\\"isSubagent\\\":\\ true*\
+                 |*\\\"is_subagent\\\":true*|*\\\"is_subagent\\\":\\ true*\
+                 |*\\\"parentConversationId\\\":\\\"[!\\\"]*|*\\\"parentConversationId\\\":\\ \\\"[!\\\"]*\
+                 |*\\\"parent_conversation_id\\\":\\\"[!\\\"]*|*\\\"parent_conversation_id\\\":\\ \\\"[!\\\"]*) exit 0 ;; esac; \
+                 case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
+                 *) [ \"${#SID}\" -gt 256 ] || case \"$IN\" in \
+                 *\\\"conversationId\\\":\\\"$SID\\\"*|*\\\"conversationId\\\":\\ \\\"$SID\\\"*\
+                 |*\\\"conversation_id\\\":\\\"$SID\\\"*|*\\\"conversation_id\\\":\\ \\\"$SID\\\"*) ;; \
+                 *) exit 0 ;; esac ;; esac; ",
+            );
+        }
     }
     read
 }
@@ -136,7 +163,12 @@ fn status_command_with_base(
     base: &str,
     target: HookInstallTarget,
 ) -> String {
-    let bound = publisher == Some("claude");
+    let binding = match publisher {
+        Some("claude") => SessionBinding::Claude,
+        Some("agy") => SessionBinding::Antigravity,
+        _ => SessionBinding::None,
+    };
+    let bound = binding != SessionBinding::None;
     let owner = publisher_guard(status_publisher(publisher));
     let read_stdin = if bound || !waiting_tools.is_empty() {
         "IN=$(cat 2>/dev/null); "
@@ -144,7 +176,7 @@ fn status_command_with_base(
         ""
     };
     let guard = if bound || matches!(target, HookInstallTarget::Host) {
-        session_binding_guard(bound)
+        session_binding_guard(binding)
     } else {
         String::new()
     };
@@ -320,7 +352,7 @@ fn hook_command_session_id_sandbox(
             r#"if (.rootConversationId|type)=="string" then .rootConversationId else empty end"#
         }
         HookIdentityField::AntigravityConversationId => {
-            r#"if (.isSubagent==true or .is_subagent==true or ((.parentConversationId|type)=="string" and (.parentConversationId|length)>0) or ((.parent_conversation_id|type)=="string" and (.parent_conversation_id|length)>0)) then empty elif (.conversationId|type)=="string" then .conversationId elif (.conversation_id|type)=="string" then .conversation_id else empty end"#
+            r#"if (.isSubagent==true or .is_subagent==true or ((.parentConversationId|type)=="string" and (.parentConversationId|length)>0) or ((.parent_conversation_id|type)=="string" and (.parent_conversation_id|length)>0)) then empty else ((if (.conversationId|type)=="string" then .conversationId elif (.conversation_id|type)=="string" then .conversation_id else "" end) as $c | (if (.rootConversationId|type)=="string" and (.rootConversationId|length)>0 then .rootConversationId elif (.root_conversation_id|type)=="string" and (.root_conversation_id|length)>0 then .root_conversation_id else "" end) as $r | if $c=="" or ($r!="" and $r!=$c) then empty else $c end) end"#
         }
     };
     format!(
@@ -1462,5 +1494,109 @@ mod tests {
                 agent.name
             );
         }
+    }
+
+    #[test]
+    fn antigravity_status_hook_filters_swarm_workers_subagents_and_foreign_panes() {
+        let tmp = TempDir::new().unwrap();
+        let base = tight_dir(&tmp.path().join("aoe-hooks-test"));
+        let coord = "11111111-2222-3333-4444-555555555555";
+        let worker = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let source = "99999999-8888-7777-6666-555555555555";
+
+        let cmd = status_command_with_base(
+            "running",
+            &[],
+            Some("agy"),
+            base.to_str().unwrap(),
+            HookInstallTarget::Host,
+        );
+
+        let reset_case = |id: &str, seed_sid: Option<&str>| {
+            let dir = tight_dir(&base.join(id));
+            let _ = std::fs::remove_file(dir.join("status"));
+            let _ = std::fs::remove_file(dir.join(format!("status.{source}")));
+            if let Some(sid) = seed_sid {
+                std::fs::write(dir.join(format!("session_id.{source}")), sid).unwrap();
+            }
+            dir
+        };
+
+        // 1. Coordinator payload (both compact and protojson-spaced) writes status + qualified status.
+        for (name, payload, bin) in [
+            (
+                "coord_compact",
+                format!(r#"{{"conversationId":"{coord}","rootConversationId":"{coord}"}}"#),
+                "agy",
+            ),
+            (
+                "coord_spaced",
+                format!(r#"{{"conversationId": "{coord}", "rootConversationId": "{coord}"}}"#),
+                "antigravity",
+            ),
+            (
+                "coord_snake",
+                format!(r#"{{"conversation_id": "{coord}"}}"#),
+                "agy",
+            ),
+        ] {
+            let dir = reset_case(name, Some(coord));
+            run_hook("sh", &cmd, name, &payload, |c| {
+                c.env("AOE_AGENT_BIN", bin)
+                    .env("AOE_SESSION_SOURCE", source);
+            });
+            assert_eq!(
+                std::fs::read_to_string(dir.join("status")).ok().as_deref(),
+                Some("running"),
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join(format!("status.{source}")))
+                    .ok()
+                    .as_deref(),
+                Some(format!("{coord}|running").as_str()),
+                "{name}"
+            );
+        }
+
+        // 2. Swarm worker (foreign conversationId, even with rootConversationId == coord) is dropped.
+        for (name, payload) in [
+            (
+                "swarm_worker_spaced",
+                format!(r#"{{"conversationId": "{worker}", "rootConversationId": "{coord}"}}"#),
+            ),
+            (
+                "swarm_worker_compact",
+                format!(r#"{{"conversationId":"{worker}","rootConversationId":"{coord}"}}"#),
+            ),
+            (
+                "subagent_bool",
+                format!(r#"{{"conversationId": "{coord}", "isSubagent": true}}"#),
+            ),
+            (
+                "subagent_parent",
+                format!(r#"{{"conversationId": "{coord}", "parentConversationId": "{coord}"}}"#),
+            ),
+        ] {
+            let dir = reset_case(name, Some(coord));
+            run_hook("sh", &cmd, name, &payload, |c| {
+                c.env("AOE_AGENT_BIN", "agy")
+                    .env("AOE_SESSION_SOURCE", source);
+            });
+            assert!(!dir.join("status").exists(), "{name} must not write status");
+            assert!(
+                !dir.join(format!("status.{source}")).exists(),
+                "{name} must not write qualified status"
+            );
+        }
+
+        // 3. Nested agy inside a Claude pane is dropped by publisher_guard.
+        let dir = reset_case("foreign_pane", Some(coord));
+        let payload = format!(r#"{{"conversationId": "{coord}"}}"#);
+        run_hook("sh", &cmd, "foreign_pane", &payload, |c| {
+            c.env("AOE_AGENT_BIN", "claude")
+                .env("AOE_SESSION_SOURCE", source);
+        });
+        assert!(!dir.join("status").exists());
     }
 }
