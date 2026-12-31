@@ -20,7 +20,7 @@ use super::{
 };
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
-use crate::session::{Item, Status};
+use crate::session::{Item, Status, StopCause};
 use crate::tui::components::hover::paint_hover_bg;
 use crate::tui::components::preview::{self, CachedPreview};
 use crate::tui::components::{
@@ -1114,16 +1114,22 @@ fn plan_plugin_statuses<'a>(
 }
 
 /// The activity column's text: remaining snooze, else the age of a
-/// resting (Idle or Unknown) row, else blank. `last_accessed_at` is only a fallback for a
-/// missing `idle_entered_at`; on an active row it reads as idle time.
+/// resting (Idle or Unknown) row, else the age of an idle-timeout auto-stopped row (anchored at
+/// `last_idle_at` so the time continues from before the stop), else blank. `last_accessed_at`
+/// is only a fallback for a missing idle timestamp; on an active row it reads as idle time.
 fn row_age(inst: &crate::session::Instance) -> String {
     if let Some(remaining) = inst.snooze_remaining() {
         return format_snooze_remaining(remaining);
     }
-    if !matches!(inst.status, Status::Idle | Status::Unknown) {
-        return String::new();
+    match inst.status {
+        Status::Idle | Status::Unknown => {
+            format_relative_age(inst.idle_entered_at.or(inst.last_accessed_at))
+        }
+        Status::Stopped if inst.stop_cause == Some(StopCause::IdleTimeout) => {
+            format_relative_age(inst.last_idle_at.or(inst.last_accessed_at))
+        }
+        _ => String::new(),
     }
-    format_relative_age(inst.idle_entered_at.or(inst.last_accessed_at))
 }
 
 impl HomeView {

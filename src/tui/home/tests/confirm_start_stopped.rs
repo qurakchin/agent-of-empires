@@ -51,6 +51,29 @@ fn stop_cause_marker_is_a_quiet_logo_distinct_from_snooze() {
 
 #[test]
 #[serial]
+fn idle_timeout_stopped_row_keeps_activity_age_from_last_idle() {
+    let (mut env, id) = stopped_session_env(Some(crate::session::StopCause::IdleTimeout), false);
+    let anchor = crate::time::Timestamp::now()
+        - crate::time::Duration::hours(2)
+        - crate::time::Duration::seconds(5);
+    env.view.mutate_instance(&id, |inst| {
+        inst.last_idle_at = Some(anchor);
+        inst.idle_entered_at = None;
+    });
+    let screen = render_home_to_string(&mut env.view, 120, 40);
+    assert!(screen.contains("2h"), "{screen}");
+
+    // Manual stops and cause-less stops keep the activity column blank.
+    for cause in [Some(crate::session::StopCause::User), None] {
+        env.view
+            .mutate_instance(&id, |inst| inst.stop_cause = cause);
+        let screen = render_home_to_string(&mut env.view, 120, 40);
+        assert!(!screen.contains("2h"), "{cause:?}: {screen}");
+    }
+}
+
+#[test]
+#[serial]
 fn prefix_icons_stay_plain_on_dim_rows() {
     use crate::tui::styles::load_theme;
     use ratatui::style::{Modifier, Style};
