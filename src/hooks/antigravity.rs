@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 
 use crate::agents::ResolvedHookEvent;
 
-use super::command::{hook_command, hook_command_session_id, json_command_is_aoe};
+use super::command::{hook_command_session_id, json_command_is_aoe, status_command_for_event};
 use super::config_io::{
     log_installed, log_removed, log_unchanged, with_config_lock, with_config_lock_policy,
     SymlinkPolicy,
@@ -81,7 +81,14 @@ pub fn install_antigravity_hooks_with_events(
                 .map(ensure_json_stdout);
             let status = event
                 .status
-                .map(|status| hook_command(status.as_str(), target))
+                .map(|status| {
+                    status_command_for_event(
+                        status,
+                        &event.waiting_tools,
+                        target,
+                        event.publisher.as_deref(),
+                    )
+                })
                 .map(ensure_json_stdout);
             let handlers: Vec<Value> = identity
                 .into_iter()
@@ -257,5 +264,26 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), "{}");
+    }
+
+    #[test]
+    fn antigravity_status_hooks_bind_publisher_and_conversation_id() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("hooks.json");
+        install(&path);
+        let config = read_json(&path);
+        let status_cmd = config["aoe"]["Stop"][1]["command"].as_str().unwrap();
+        assert!(
+            status_cmd.contains("[ \"$AOE_AGENT_BIN\" = agy ]"),
+            "status hook must guard AOE_AGENT_BIN: {status_cmd}"
+        );
+        assert!(
+            status_cmd.contains("[ \"$AOE_AGENT_BIN\" = antigravity ]"),
+            "status hook must accept antigravity binary name: {status_cmd}"
+        );
+        assert!(
+            status_cmd.contains("conversationId"),
+            "status hook must bind to coordinator conversationId: {status_cmd}"
+        );
     }
 }
